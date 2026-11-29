@@ -3121,3 +3121,63 @@ html, body {
 .kpi-item strong {
   font-variant-numeric: tabular-nums;
 }
+
+/* Wave 5 (B-05): header never overlaps the view tabs; hunter table never widens the page. */
+.soc-header {
+  column-gap: 0.75rem;
+}
+
+.brand-block {
+  flex: 0 3 230px;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+}
+
+.brand-block .brand-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+}
+
+.brand-title {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.view-switcher {
+  flex: 0 0 auto;
+  min-width: 0;
+}
+
+.header-telemetry {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.header-telemetry #operatorAuthBadge {
+  flex: 0 1 auto;
+  min-width: 6rem;
+}
+
+.soc-view,
+.soc-view > .card,
+.soc-view > article,
+.hunter-grid,
+.hunter-grid > .card,
+#recommendedHuntingGuides {
+  min-width: 0;
+  max-width: 100%;
+}
+
+#recommendedHuntingGuides .inv-table-scroll,
+.inv-table-scroll {
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: auto;
+}

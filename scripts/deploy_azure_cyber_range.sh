@@ -966,9 +966,24 @@ teardown_resource_group() {
   require_az
   if [[ "$DRY_RUN" -eq 1 ]]; then
     echo "dry-run: az group delete --name ThreatFusion-RG --yes && az group wait --name ThreatFusion-RG --deleted && rm -f /tmp/threatfusion-range-demo/azure_portal_state.json"
+    echo "dry-run: az ad app list --display-name ThreatFusion-SOC-Platform && az ad app delete --id <appId>   # residual Entra registration, errors ignored"
     return 0
   fi
   az group delete --name ThreatFusion-RG --yes && az group wait --name ThreatFusion-RG --deleted && rm -f /tmp/threatfusion-range-demo/azure_portal_state.json
+  delete_residual_entra_app
+}
+
+# Remove any leftover ThreatFusion-SOC-Platform Entra app registration. Absent apps and
+# directory permission errors are ignored so teardown never fails on this best-effort cleanup.
+delete_residual_entra_app() {
+  local app_ids app_id
+  app_ids="$(az ad app list --display-name ThreatFusion-SOC-Platform --query '[].appId' -o tsv 2>/dev/null || true)"
+  while IFS= read -r app_id; do
+    app_id="${app_id%$'\r'}"
+    [[ -n "$app_id" ]] || continue
+    az ad app delete --id "$app_id" >/dev/null 2>&1 || true
+  done <<<"$app_ids"
+  return 0
 }
 
 provision_live_azure() {

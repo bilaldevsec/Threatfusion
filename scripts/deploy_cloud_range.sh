@@ -1229,11 +1229,15 @@ if [[ ! -f "${MTLS_DIR}/server.pem" || ! -f "${MTLS_DIR}/server.key" ]]; then
   rm -f "${MTLS_DIR}/server.csr" "${MTLS_DIR}/server.ext"
   chmod 600 "${MTLS_DIR}/server.key" "${MTLS_DIR}/server.pem"
 fi
+if [[ -f "${MTLS_DIR}/approver.pem" ]] && ! openssl x509 -in "${MTLS_DIR}/approver.pem" -noout -text 2>/dev/null | grep -qF "URI:urn:threatfusion:human:${APPROVER_ACTOR}"; then
+  # A leaf issued with a stale SAN prefix can never enroll; reissue it under the human CA.
+  rm -f "${MTLS_DIR}/approver.pem" "${MTLS_DIR}/approver.key"
+fi
 if [[ ! -f "${MTLS_DIR}/approver.pem" || ! -f "${MTLS_DIR}/approver.key" ]]; then
   openssl req -new -newkey rsa:2048 -nodes \
     -keyout "${MTLS_DIR}/approver.key" -out "${MTLS_DIR}/approver.csr" \
     -subj "/CN=${APPROVER_ACTOR}" >/dev/null 2>&1
-  printf '%s\n' "basicConstraints=CA:FALSE" "keyUsage=digitalSignature,keyEncipherment" "extendedKeyUsage=clientAuth" "subjectAltName=URI:urn:threatfusion:analyst:${APPROVER_ACTOR}" > "${MTLS_DIR}/approver.ext"
+  printf '%s\n' "basicConstraints=CA:FALSE" "keyUsage=digitalSignature,keyEncipherment" "extendedKeyUsage=clientAuth" "subjectAltName=URI:urn:threatfusion:human:${APPROVER_ACTOR}" > "${MTLS_DIR}/approver.ext"
   openssl x509 -req -in "${MTLS_DIR}/approver.csr" -CA "${MTLS_DIR}/ca.pem" -CAkey "${MTLS_DIR}/ca.key" -CAcreateserial \
     -out "${MTLS_DIR}/approver.pem" -days 30 -sha256 -extfile "${MTLS_DIR}/approver.ext" >/dev/null 2>&1
   rm -f "${MTLS_DIR}/approver.csr" "${MTLS_DIR}/approver.ext"
@@ -1249,7 +1253,10 @@ cert_path = Path(sys.argv[2])
 ca_path = Path(sys.argv[3])
 actor = sys.argv[4]
 policy.init_policy_directory(policy_dir)
-if policy.active_fingerprint(policy_dir, actor) is None:
+if not (policy_dir / policy.FILENAME).exists():
+    # Cold start: an empty policy directory has no registry to extend, so create it.
+    policy.init(policy_dir, cert_path, ca_path, actor)
+elif policy.active_fingerprint(policy_dir, actor) is None:
     policy.enroll(policy_dir, cert_path, ca_path, actor)
 MTLS_PY
 cat > /opt/threatfusion/run-console-watchdog.sh <<'WATCH'

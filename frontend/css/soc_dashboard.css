@@ -315,3 +315,12 @@
     -webkit-overflow-scrolling: touch;
   }
 }
+
+/* Wave 5 (B-05): table scroll wrappers and their grid/flex parents may shrink below table width. */
+.card,
+.inv-table-wrap,
+.inv-table-scroll,
+#recommendedHuntingGuides {
+  min-width: 0;
+  max-width: 100%;
+}

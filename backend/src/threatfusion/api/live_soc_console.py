@@ -9,6 +9,7 @@ workbench read local files. Containment stays unauthorized.
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import hmac
 import io
@@ -128,6 +129,110 @@ def _add_missing_flow_columns(conn: sqlite3.Connection, existing: set[str]) -> N
                     raise
 
 
+class _ClosingConnection(sqlite3.Connection):
+    """SQLite connection whose ``with`` block commits/rolls back and then closes.
+
+    The stdlib context manager only ends the transaction and leaves the file descriptor open,
+    which leaked one descriptor per request under concurrent UI hydration. Every
+    ``with _connect(...) as conn:`` call site now releases its descriptor deterministically.
+    """
+
+    def __exit__(self, exc_type, exc_value, traceback):  # type: ignore[no-untyped-def]
+        try:
+            return super().__exit__(exc_type, exc_value, traceback)
+        finally:
+            self.close()
+
+
+# Registry guard only: held for dictionary bookkeeping, never across queries or DDL.
+_SCHEMA_READY: set[tuple[Any, ...]] = set()
+_SCHEMA_INIT_LOCKS: dict[tuple[Any, ...], threading.Lock] = {}
+
+
+def _schema_environment_fingerprint() -> str:
+    """Digest of the environment inputs that drive lab/production RBAC seeding."""
+    material = "\0".join(
+        f"{name}={value}"
+        for name, value in sorted(os.environ.items())
+        if name.startswith(("TF_", "THREATFUSION_"))
+    )
+    return hashlib.sha256(material.encode("utf-8", "replace")).hexdigest()
+
+
+def _schema_key(db_path: Path) -> tuple[Any, ...] | None:
+    """Identity of the database file plus seeding environment, or None for an empty file."""
+    try:
+        info = os.stat(db_path)
+    except OSError:
+        return None
+    if info.st_size == 0:
+        return None
+    return (str(db_path.resolve()), info.st_dev, info.st_ino, _schema_environment_fingerprint())
+
+
+def _init_live_schema(conn: sqlite3.Connection) -> None:
+    """Create/migrate the console schema and seed RBAC rows (idempotent DDL)."""
+    previous = conn.isolation_level
+    conn.isolation_level = None
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.isolation_level = previous
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS live_flows (
+            flow_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            observed_at_utc TEXT NOT NULL,
+            features_json TEXT NOT NULL,
+            rf_attack_probability REAL,
+            decision TEXT NOT NULL,
+            evidence_state TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            model_sha256 TEXT NOT NULL,
+            production_fusion_enabled INTEGER NOT NULL
+        )
+        """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS analyst_notes (
+            note_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            flow_id INTEGER,
+            author_id TEXT NOT NULL,
+            note_text TEXT NOT NULL,
+            created_at_utc TEXT NOT NULL
+        )
+        """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS live_campaigns (
+            campaign_id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            source_label TEXT NOT NULL,
+            created_at_utc TEXT NOT NULL,
+            member_count INTEGER NOT NULL
+        )
+        """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS context_memory (
+            memory_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            entity_ip_or_subnet TEXT NOT NULL,
+            service_or_port TEXT NOT NULL DEFAULT '',
+            expected_behavior_rule TEXT NOT NULL,
+            created_from_flow_id INTEGER,
+            operator_id TEXT NOT NULL,
+            created_at_utc TEXT NOT NULL,
+            UNIQUE(entity_ip_or_subnet, service_or_port)
+        )
+        """)
+    existing = {row[1] for row in conn.execute("PRAGMA table_info(live_flows)")}
+    _add_missing_flow_columns(conn, existing)
+    conn.execute("""
+        CREATE UNIQUE INDEX IF NOT EXISTS live_flows_source_event_id
+        ON live_flows(source_event_id)
+        WHERE source_event_id IS NOT NULL
+        """)
+    _ensure_enterprise_catalog(conn)
+    from threatfusion.operations.commercial_hardening import ensure_auth_audit_schema
+
+    ensure_auth_audit_schema(conn)
+    conn.commit()
+
+
 def _connect(db_path: Path) -> sqlite3.Connection:
     ensure_secure_parent_dir(db_path.parent)
     try:
@@ -137,70 +242,32 @@ def _connect(db_path: Path) -> sqlite3.Connection:
     except FileNotFoundError:
         precreate_sqlite_0600(db_path)
     with scoped_umask_077():
-        conn = sqlite3.connect(str(db_path), timeout=15.0)
-        conn.row_factory = sqlite3.Row
-        with _SCHEMA_LOCK:
+        conn = sqlite3.connect(str(db_path), timeout=15.0, factory=_ClosingConnection)
+        try:
+            conn.row_factory = sqlite3.Row
             previous = conn.isolation_level
             conn.isolation_level = None
             conn.execute("PRAGMA busy_timeout = 15000")
-            conn.execute("PRAGMA journal_mode=WAL")
             conn.isolation_level = previous
             conn.execute("PRAGMA synchronous=NORMAL")
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS live_flows (
-                    flow_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    observed_at_utc TEXT NOT NULL,
-                    features_json TEXT NOT NULL,
-                    rf_attack_probability REAL,
-                    decision TEXT NOT NULL,
-                    evidence_state TEXT NOT NULL,
-                    reason TEXT NOT NULL,
-                    model_sha256 TEXT NOT NULL,
-                    production_fusion_enabled INTEGER NOT NULL
-                )
-                """)
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS analyst_notes (
-                    note_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    flow_id INTEGER,
-                    author_id TEXT NOT NULL,
-                    note_text TEXT NOT NULL,
-                    created_at_utc TEXT NOT NULL
-                )
-                """)
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS live_campaigns (
-                    campaign_id TEXT PRIMARY KEY,
-                    title TEXT NOT NULL,
-                    source_label TEXT NOT NULL,
-                    created_at_utc TEXT NOT NULL,
-                    member_count INTEGER NOT NULL
-                )
-                """)
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS context_memory (
-                    memory_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    entity_ip_or_subnet TEXT NOT NULL,
-                    service_or_port TEXT NOT NULL DEFAULT '',
-                    expected_behavior_rule TEXT NOT NULL,
-                    created_from_flow_id INTEGER,
-                    operator_id TEXT NOT NULL,
-                    created_at_utc TEXT NOT NULL,
-                    UNIQUE(entity_ip_or_subnet, service_or_port)
-                )
-                """)
-            existing = {row[1] for row in conn.execute("PRAGMA table_info(live_flows)")}
-            _add_missing_flow_columns(conn, existing)
-            conn.execute("""
-                CREATE UNIQUE INDEX IF NOT EXISTS live_flows_source_event_id
-                ON live_flows(source_event_id)
-                WHERE source_event_id IS NOT NULL
-                """)
-            _ensure_enterprise_catalog(conn)
-            from threatfusion.operations.commercial_hardening import ensure_auth_audit_schema
-
-            ensure_auth_audit_schema(conn)
-            conn.commit()
+            key = _schema_key(db_path)
+            if key is None or key not in _SCHEMA_READY:
+                # Schema DDL and seeding run once per (path, inode, environment). Only first-time
+                # initialisation of the same database serialises; read/query work never does.
+                with _SCHEMA_LOCK:
+                    init_lock = _SCHEMA_INIT_LOCKS.setdefault(
+                        key or (str(db_path.resolve()),), threading.Lock()
+                    )
+                with init_lock:
+                    key = _schema_key(db_path)
+                    if key is None or key not in _SCHEMA_READY:
+                        _init_live_schema(conn)
+                        ready_key = _schema_key(db_path)
+                        if ready_key is not None:
+                            _SCHEMA_READY.add(ready_key)
+        except BaseException:
+            conn.close()
+            raise
     harden_sqlite_permissions(db_path)
     return conn
 
@@ -5852,14 +5919,39 @@ def _n8n_contract_base(contract_base_url: str, override: str | None) -> str:
     return f"http://host.docker.internal:{port}"
 
 
+_N8N_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost"})
+_N8N_LOOPBACK_PORT = 5678
+
+
+def _n8n_loopback_webhook_allowed(webhook_url: str) -> bool:
+    """Allow loopback egress only for the operator-configured local n8n sidecar.
+
+    Outside production loopback is always permitted (lab/test behaviour). In production the
+    webhook must be exactly ``THREATFUSION_N8N_WEBHOOK_URL``, on ``127.0.0.1``/``localhost`` and
+    port 5678. IMDS/WireServer and every other private or loopback target stay blocked by
+    ``safe_urlopen`` regardless of this flag.
+    """
+    from threatfusion.operations.commercial_hardening import threatfusion_environment
+
+    if threatfusion_environment() != "production":
+        return True
+    configured = os.environ.get("THREATFUSION_N8N_WEBHOOK_URL", "").strip()
+    if not configured or str(webhook_url or "").strip() != configured:
+        return False
+    try:
+        parts = urllib.parse.urlsplit(configured)
+        host = (parts.hostname or "").strip().lower()
+        return host in _N8N_LOOPBACK_HOSTS and parts.port == _N8N_LOOPBACK_PORT
+    except ValueError:
+        return False
+
+
 def _post_n8n_webhook(
     webhook_url: str,
     envelope: dict[str, Any],
     *,
     hmac_secret: str = "",
 ) -> tuple[int, dict[str, Any]]:
-    from threatfusion.operations.commercial_hardening import threatfusion_environment
-
     encoded = _canonical_body(envelope)
     signing_secret = (
         hmac_secret.strip()
@@ -5876,8 +5968,12 @@ def _post_n8n_webhook(
         method="POST",
     )
     parsed_host = (urllib.parse.urlsplit(webhook_url).hostname or "").strip().lower()
+    loopback_allowed = _n8n_loopback_webhook_allowed(webhook_url)
     allowed_hosts: tuple[str, ...] = (
-        (parsed_host,) if parsed_host in {"n8n", "host.docker.internal"} else ()
+        (parsed_host,)
+        if parsed_host in {"n8n", "host.docker.internal"}
+        or (parsed_host in _N8N_LOOPBACK_HOSTS and loopback_allowed)
+        else ()
     )
     try:
         with safe_urlopen(
@@ -5885,7 +5981,7 @@ def _post_n8n_webhook(
             timeout=30.0,
             max_bytes=65_536,
             allowed_schemes=("https", "http"),
-            allow_loopback=(threatfusion_environment() != "production"),
+            allow_loopback=loopback_allowed,
             allowed_hosts=allowed_hosts,
         ) as response:
             raw = response.read(65_536)
@@ -10034,7 +10130,7 @@ def verify_entra_token(db_path: Path, token: str) -> dict[str, Any]:
     operator_role = ""
     if db_path.is_file():
         try:
-            with _connect_readonly(db_path) as conn:
+            with contextlib.closing(_connect_readonly(db_path)) as conn:
                 op_row = conn.execute(
                     "SELECT role FROM console_operators WHERE actor_id = ?",
                     (actor,),
