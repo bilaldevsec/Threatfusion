@@ -357,8 +357,8 @@
           </div>
         </div>
         <div id="campaignQueueStatus" data-evidence-state="unavailable">Stored campaigns have not been loaded.</div>
-        <div class="inv-table-wrap">
-          <table class="inv-table">
+        <div class="inv-table-wrap inv-table-scroll" role="region" tabindex="0" aria-label="Investigations queue table">
+          <table class="inv-table" id="investigationsQueueTable">
             <thead>
               <tr>
                 <th>Priority</th>
@@ -743,7 +743,7 @@
       <section class="soc-view" id="socViewHunter" data-soc-view="hunter" role="tabpanel" aria-labelledby="navTabHunter" aria-label="AI Threat Hunter">
         <article class="card" id="recommendedHuntingGuides" style="background: #111827;" aria-label="Recommended Hunting Guides">
           <h3>Recommended Hunting Guides (Continuous Background Hunt)</h3>
-          <div class="inv-table-wrap">
+          <div class="inv-table-wrap inv-table-scroll" role="region" tabindex="0" aria-label="Recommended hunting guides table">
             <table class="inv-table" id="huntingGuidesTable">
               <thead>
                 <tr>
@@ -840,7 +840,7 @@
         </article>
         <article class="card" id="mitreCoverageMatrix" style="background: #111827;">
           <h3>Read-only MITRE and CVE coverage</h3>
-          <div class="inv-table-wrap">
+          <div class="inv-table-wrap inv-table-scroll" role="region" tabindex="0" aria-label="Read-only MITRE and CVE coverage table">
             <table class="inv-table">
               <thead>
                 <tr>
@@ -870,7 +870,7 @@
           <article class="card" id="assetInventoryCard" style="background: #111827;">
             <h3>Digital Asset &amp; IOC Inventory</h3>
             <p id="assetInventoryStatus" data-evidence-state="unavailable">Asset inventory has not been loaded.</p>
-            <div class="inv-table-wrap">
+            <div class="inv-table-wrap inv-table-scroll" role="region" tabindex="0" aria-label="Digital asset and IOC inventory table">
               <table class="inv-table">
                 <thead>
                   <tr>

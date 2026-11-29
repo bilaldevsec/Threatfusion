@@ -975,6 +975,14 @@
     return (value * 100).toFixed(1) + '%';
   }
 
+  function formatRfDecisionPercent(decision, score) {
+    const value = Number(score);
+    if (!Number.isFinite(value)) return 'unavailable';
+    const clamped = Math.max(0, Math.min(1, value));
+    const display = String(decision || '') === 'Benign' ? (1 - clamped) : clamped;
+    return (display * 100).toFixed(1) + '%';
+  }
+
   function formatDisplayUtc(value) {
     const raw = String(value || '').trim();
     const match = raw.match(/^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2})/);
@@ -996,7 +1004,7 @@
     const token = inc && (inc.decision === 'Attack' || inc.decision === 'Benign')
       ? inc.decision
       : String((inc && inc.decision) || 'withheld');
-    if (token === 'Attack' || token === 'Benign') return token + ' ' + formatRfPercent(inc.uncalibratedScore);
+    if (token === 'Attack' || token === 'Benign') return token + ' ' + formatRfDecisionPercent(token, inc.uncalibratedScore);
     return token;
   }
 
@@ -2028,10 +2036,11 @@
       renderEvidenceLockerQueries(null);
       renderTimelineGroupedView(null);
       renderModelProofSandbox(null);
+      resetVisualObservatory();
       setDnnBadge(null);
       return;
     }
-    const scoreText = formatRfPercent(inc.uncalibratedScore);
+    const scoreText = formatRfDecisionPercent(inc.decision, inc.uncalibratedScore);
     const headline = inc.advisory && inc.advisory.summaryHeadline
       ? String(inc.advisory.summaryHeadline)
       : ((inc.live ? 'Stored flow ' : 'Recorded case ') + String(inc.id));
@@ -2075,7 +2084,7 @@
     markResponseProgress(inc);
     const rfBadge = document.getElementById('flowRfBadge');
     if (rfBadge) {
-      rfBadge.textContent = 'Frozen RF ' + String(inc.decision || 'withheld') + ' ' + formatRfPercent(inc.uncalibratedScore);
+      rfBadge.textContent = 'Frozen RF ' + String(inc.decision || 'withheld') + ' ' + formatRfDecisionPercent(inc.decision, inc.uncalibratedScore);
     }
     const aeBadge = document.getElementById('flowAeBadge');
     if (aeBadge) {
@@ -2527,7 +2536,7 @@
       <div class="tier-section" data-blast-ui-tier="unicorn-progressive-disclosure-v1">
         <div class="tier-header">
           <span class="tier-1-title">Tier 1: Primary Triage Signal (Decision Authority)</span>
-          <span class="badge badge-rf-confidence">Sole Authority: Random Forest (${formatRfPercent(inc.uncalibratedScore)})</span>
+          <span class="badge badge-rf-confidence">Sole Authority: Random Forest (${formatRfDecisionPercent(inc.decision, inc.uncalibratedScore)})</span>
         </div>
         <div class="evidence-grid">
           <div class="evidence-cell">
@@ -2682,7 +2691,7 @@
           <div class="anatomy-block" data-anatomy-block="1">
             <h4>Block 1: Executive Summary</h4>
             <div><b>Risk Level:</b> <span class="badge badge-decision">${inc.decision === 'Benign' ? 'INFORMATIONAL' : inc.decision !== 'Attack' ? 'WITHHELD' : (inc.uncalibratedScore >= 0.9 ? 'CRITICAL' : (inc.uncalibratedScore >= 0.7 ? 'HIGH' : 'MEDIUM'))}</span></div>
-            <div><b>RF Confidence:</b> ${formatRfPercent(inc.uncalibratedScore)}</div>
+            <div><b>RF Confidence:</b> ${formatRfDecisionPercent(inc.decision, inc.uncalibratedScore)}</div>
             <div><b>Priority Rank:</b> ${inc.decision === 'Attack' ? ('#' + (inc.secondaryAe && inc.secondaryAe.status === 'ANOMALY_CONFIRMED' ? 1 : 2)) : 'Informational'}</div>
             <div style="margin-top: 0.25rem;"><b>Affected Assets:</b> <code>${escapeHtml(assetLine)}</code></div>
           </div>
@@ -4813,16 +4822,22 @@
         renderModelProofSandbox(inc);
         fillModelProofInputs(features);
       }
-      renderVisualObservatory(data);
-      if (results && data && data.original) {
-        const latency = Number(data.inference_latency_ms);
-        results.textContent = [
-          proofScoreLine(data.original),
-          'Inference Latency (ms): ' + (Number.isFinite(latency) ? latency.toFixed(3) : 'unavailable')
-        ].join('\n');
-        results.setAttribute('data-evidence-state', data.evidence_state || 'advisory_simulation');
-      } else if (results) {
-        results.textContent = actionFailureText(data, resp);
+      if (resp.ok) {
+        if (results && data && data.original) {
+          const latency = Number(data.inference_latency_ms);
+          results.textContent = [
+            proofScoreLine(data.original),
+            'Inference Latency (ms): ' + (Number.isFinite(latency) ? latency.toFixed(3) : 'unavailable')
+          ].join('\n');
+          results.setAttribute('data-evidence-state', data.evidence_state || 'advisory_simulation');
+        } else if (results) {
+          results.textContent = actionFailureText(data, resp);
+        }
+        renderVisualObservatory(data);
+      } else {
+        if (modelProofLoadedFlowId === flowId) modelProofLoadedFlowId = null;
+        resetVisualObservatory();
+        if (results) results.textContent = actionFailureText(data, resp);
       }
     } catch (err) {
       if (modelProofLoadedFlowId === flowId) modelProofLoadedFlowId = null;
@@ -4830,6 +4845,7 @@
       const activeInc = selectedIncident();
       const activeFlow = activeInc ? Number(activeInc.flowId || activeInc.flow_id) : 0;
       if (activeInc && activeFlow !== flowId) return;
+      resetVisualObservatory();
       if (results) results.textContent = 'Live inference unavailable.';
     }
   }
@@ -6077,6 +6093,16 @@
     container.innerHTML = renderHbarRowsHtml(rows, max);
   }
 
+  function resetVisualObservatory() {
+    setGauge('gaugeRfFill', 'gaugeRfThreshold', 'gaugeRfValue', 0, 0.5, 'Frozen RF: waiting');
+    setGauge('gaugeAeFill', 'gaugeAeThreshold', 'gaugeAeValue', 0, 0.5, 'v2 AE MSE: waiting');
+    setGauge('gaugeDnnFill', 'gaugeDnnThreshold', 'gaugeDnnValue', 0, 0.5, 'PyTorch DNN (9-Class): waiting');
+    const dnnChart = document.getElementById('dnnSoftmaxChart');
+    if (dnnChart) dnnChart.textContent = 'Waiting for a scored flow.';
+    const aeChart = document.getElementById('aeFeatureErrorChart');
+    if (aeChart) aeChart.textContent = 'Waiting for a scored flow.';
+  }
+
   function renderVisualObservatory(data) {
     if (!data || typeof data !== 'object') return;
     const isPerturbed = Boolean(data.perturbed && typeof data.perturbed === 'object');
@@ -6486,11 +6512,40 @@
     }
   }
 
+  function clearSessionActionBanners() {
+    window.clearTimeout(toastTimer);
+    const toast = document.getElementById('socToast');
+    if (toast) {
+      toast.hidden = true;
+      toast.textContent = '';
+      toast.removeAttribute('data-evidence-state');
+    }
+    const actionBanner = document.getElementById('actionStatusBanner');
+    if (actionBanner) {
+      actionBanner.textContent = 'No analyst action recorded yet.';
+      actionBanner.setAttribute('data-evidence-state', 'unavailable');
+      actionBanner.removeAttribute('data-reason');
+    }
+    const legacyBanner = document.getElementById('actionBanner');
+    if (legacyBanner) {
+      legacyBanner.textContent = '';
+      legacyBanner.setAttribute('data-evidence-state', 'unavailable');
+      legacyBanner.removeAttribute('data-reason');
+    }
+    setLiveText('liveQueueStatus', 'Live queue has not been loaded.', 'unavailable');
+    setLiveText('campaignQueueStatus', 'Stored campaigns have not been loaded.', 'unavailable');
+    const noteInput = document.getElementById('analystNoteText');
+    if (noteInput) noteInput.value = '';
+    resetVisualObservatory();
+    renderPlaybookPreview(null);
+  }
+
   function handleAuthExpired(reason) {
     authSessionExpired = true;
     sessionIdentity = null;
     liveCsrfToken = '';
     clearLegacyClientSessionStorage();
+    clearSessionActionBanners();
     paintOperatorBadge('unverified local label', false);
     applyContainmentGuard(null);
     enforceAuthGate();
@@ -6576,6 +6631,7 @@
       });
       const data = await readActionPayload(resp);
       if (resp.ok && data.authenticated === true) {
+        clearSessionActionBanners();
         applyAuthenticatedSession(data);
         identityStatus(headerLineForSession(data), data.identity_verified ? 'verified' : 'unavailable');
         identityGateSwitchMode = false;
@@ -6606,6 +6662,7 @@
       });
       const data = await readActionPayload(resp);
       if (resp.ok && data.authenticated === true) {
+        clearSessionActionBanners();
         applyAuthenticatedSession(data);
         identityStatus(headerLineForSession(data), 'unavailable');
         identityGateSwitchMode = false;
@@ -6633,6 +6690,7 @@
     liveCsrfToken = '';
     authSessionExpired = false;
     clearLegacyClientSessionStorage();
+    clearSessionActionBanners();
     paintOperatorBadge('unverified local label', false);
     applyContainmentGuard(null);
     identityStatus('Signed out. Authenticate to re-enter the SOC console.', 'unavailable');
@@ -6962,6 +7020,9 @@
     portableHandoffEvidenceState,
     escapeHtml,
     formatCopilotAnswer,
+    formatRfDecisionPercent,
+    rfDecisionLabel,
+    clearSessionActionBanners,
     setDnnBadge,
     selectedLiveFlowId,
     inspectHuntGuide,

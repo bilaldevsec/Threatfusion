@@ -636,7 +636,8 @@ class TestDockerStackAndN8nWorkflow:
         assert "n8nio/n8n:1.68.0" in content
         assert "strangebee/thehive:5.2.10" in content
         assert "chromadb/chroma:0.5.20" in content
-        assert "threatfusion-contract-runtime:3.11.10-slim" in content
+        assert "threatfusion-contract-misp:3.11.10-slim" in content
+        assert "threatfusion-contract-callback:3.11.10-slim" in content
         assert "Dockerfile.contract" in content
         assert "image: python:3.11.10-slim" not in content
         dockerfile_contract = (REPO_ROOT / "docker" / "Dockerfile.contract").read_text(
@@ -668,13 +669,18 @@ class TestDockerStackAndN8nWorkflow:
         compose_doc = yaml.safe_load(compose_path.read_text(encoding="utf-8"))
         services = compose_doc["services"]
 
-        for service_name in ("misp-connector", "threatfusion-callback"):
+        expected_images = {
+            "misp-connector": "threatfusion-contract-misp:3.11.10-slim",
+            "threatfusion-callback": "threatfusion-contract-callback:3.11.10-slim",
+        }
+        assert services["misp-connector"]["image"] != services["threatfusion-callback"]["image"]
+        for service_name, expected_image in expected_images.items():
             svc = services[service_name]
             build_cfg = svc.get("build")
             assert isinstance(build_cfg, dict), f"{service_name} must declare a build section"
             assert build_cfg.get("context") == "."
             assert build_cfg.get("dockerfile") == "Dockerfile.contract"
-            assert svc.get("image") == "threatfusion-contract-runtime:3.11.10-slim"
+            assert svc.get("image") == expected_image
             assert svc.get("image") != "python:3.11.10-slim"
             for vol in svc.get("volumes", []):
                 assert "/home/" not in str(vol)

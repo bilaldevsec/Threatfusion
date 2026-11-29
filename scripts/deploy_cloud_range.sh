@@ -380,7 +380,17 @@ azure_delegate() {
   if [[ "$LOW_COST_TIER" -eq 1 ]]; then
     extra+=(--low-cost-tier)
   fi
-  TF_AZURE_RANGE_IMPL=1 bash "$ROOT/scripts/deploy_azure_cyber_range.sh" ${extra[@]+"${extra[@]}"} "$flag"
+  if [[ "$flag" == "--provision-live-azure" ]]; then
+    ensure_admin_ssh_key
+    if [[ "$DRY_RUN" -eq 1 || -f "${SSH_IDENTITY}.pub" ]]; then
+      AZURE_SSH_KEY_FILE="${SSH_IDENTITY}.pub" \
+        TF_AZURE_RANGE_IMPL=1 bash "$ROOT/scripts/deploy_azure_cyber_range.sh" ${extra[@]+"${extra[@]}"} "$flag"
+    else
+      TF_AZURE_RANGE_IMPL=1 bash "$ROOT/scripts/deploy_azure_cyber_range.sh" ${extra[@]+"${extra[@]}"} "$flag"
+    fi
+  else
+    TF_AZURE_RANGE_IMPL=1 bash "$ROOT/scripts/deploy_azure_cyber_range.sh" ${extra[@]+"${extra[@]}"} "$flag"
+  fi
   mirror_azure_portal_state
 }
 
@@ -725,6 +735,7 @@ ssh_base() {
   printf '%s\n' "-i" "$SSH_IDENTITY" \
     "-o" "StrictHostKeyChecking=accept-new" \
     "-o" "BatchMode=yes" \
+    "-o" "ConnectionAttempts=3" \
     "-o" "ServerAliveInterval=30" \
     "-o" "ServerAliveCountMax=6" \
     "-o" "ConnectTimeout=15"
@@ -973,18 +984,56 @@ simulate_range_attack() {
   verify_live_flow_bridge
 }
 
+sync_azure_range_ssh_keys() {
+  [[ "$PROVIDER" == "azure" && "$DRY_RUN" -eq 0 ]] || return 0
+  ensure_admin_ssh_key
+  local pub_file="${SSH_IDENTITY}.pub"
+  [[ -f "$pub_file" ]] || return 0
+  command -v az >/dev/null 2>&1 || return 0
+  load_existing_public_ips
+  local rg="${RESOURCE_GROUP:-ThreatFusion-RG}"
+  local ssh_user="${TF_SSH_USER:-${SSH_USER:-azureuser}}"
+  local -a ssh_args=()
+  local _a
+  while IFS= read -r _a; do
+    ssh_args+=("$_a")
+  done < <(ssh_base)
+  local pair vm_name vm_host pub_val=""
+  for pair in \
+    "tf-soc-victim-vm:${VICTIM_HOST:-${VICTIM_PUBLIC:-}}" \
+    "tf-attacker-redteam-vm:${ATTACKER_HOST:-${ATTACKER_PUBLIC:-}}"; do
+    vm_name="${pair%%:*}"
+    vm_host="${pair#*:}"
+    [[ -n "$vm_host" && "$vm_host" != "None" ]] || continue
+    if ! ssh ${ssh_args[@]+"${ssh_args[@]}"} "${ssh_user}@${vm_host}" "true" >/dev/null 2>&1; then
+      if [[ -z "$pub_val" ]]; then
+        pub_val="$(tr -d '\r\n' < "$pub_file")"
+      fi
+      if [[ -n "$pub_val" ]]; then
+        az vm user update \
+          --resource-group "$rg" \
+          --name "$vm_name" \
+          --username "$ssh_user" \
+          --ssh-key-value "$pub_val" >/dev/null || true
+      fi
+    fi
+  done
+}
+
 deploy_full_stack() {
   local target env_file
   local -a ssh_args=()
   ensure_admin_ssh_key
   require_stack_env
+  sync_azure_range_ssh_keys
   install_attacker_tooling
   if [[ "$DRY_RUN" -eq 1 ]]; then
     echo "dry-run: deploy_full_stack preflight passed."
     echo "dry-run: rsync repo to victim:/opt/threatfusion excluding .git data/raw data/interim *.npy venv __pycache__ .env"
     echo "dry-run: THREATFUSION_ENV=production docker compose restart: unless-stopped"
     echo "dry-run: install and enable threatfusion-eve-follower.service with /opt/threatfusion-venv/bin/python"
-    echo "dry-run: poll /readyz then ssh -N -L 8766:127.0.0.1:8766"
+    echo "dry-run: provision Victim mTLS PKI + /var/lib/threatfusion/operator-policy and start :8766 + :8767 watchdogs"
+    echo "dry-run: poll /readyz then ssh -N -L 8766:127.0.0.1:8766 -L 8767:127.0.0.1:8767"
     verify_live_flow_bridge
     return 0
   fi
@@ -995,6 +1044,7 @@ deploy_full_stack() {
   umask 077
   cat > "$env_file" <<EOF
 THREATFUSION_ENV=production
+THREATFUSION_CLOUD_PROVIDER=${PROVIDER}
 THREATFUSION_DATA_DIR=/var/lib/threatfusion
 THREATFUSION_LIVE_CONSOLE_DB=/var/lib/threatfusion/threatfusion-live-console.sqlite3
 THREATFUSION_MISP_API_KEY=${THREATFUSION_MISP_API_KEY:-}
@@ -1004,6 +1054,10 @@ THREATFUSION_THEHIVE_SECRET=${THREATFUSION_THEHIVE_SECRET:-}
 THREATFUSION_THEHIVE_API_KEY=${THREATFUSION_THEHIVE_API_KEY:-}
 THREATFUSION_N8N_USER=${THREATFUSION_N8N_USER:-}
 THREATFUSION_N8N_PASSWORD=${THREATFUSION_N8N_PASSWORD:-}
+THREATFUSION_N8N_WEBHOOK_URL=${THREATFUSION_N8N_WEBHOOK_URL:-http://127.0.0.1:5678/webhook/threatfusion-live-console}
+THREATFUSION_OPERATOR_POLICY_DIR=/var/lib/threatfusion/operator-policy
+THREATFUSION_CALLBACK_DATA_DIR=/var/lib/threatfusion
+THREATFUSION_CONTAINER_SOAR_DB_PATH=/app/data/threatfusion-live-soar.sqlite3
 TF_ADMIN_EMAIL=${TF_ADMIN_EMAIL:-admin@threatfusion.local}
 TF_ADMIN_SECRET=${TF_ADMIN_SECRET:-}
 GEMINI_ENABLED=${GEMINI_ENABLED:-false}
@@ -1041,9 +1095,13 @@ EOF
 set -euo pipefail
 cd /opt/threatfusion
 chmod 600 .env
-sudo mkdir -p /var/lib/threatfusion
-sudo chown "$(id -u):$(id -g)" /var/lib/threatfusion
-chmod 700 /var/lib/threatfusion
+sudo mkdir -p /opt/threatfusion/data /var/lib/threatfusion
+sudo chown "$(id -u):$(id -g)" /opt/threatfusion/data /var/lib/threatfusion
+chmod 700 /opt/threatfusion/data /var/lib/threatfusion
+grep -v -E '^(THREATFUSION_UID|THREATFUSION_GID)=' .env > .env.tmp || true
+printf 'THREATFUSION_UID=%s\nTHREATFUSION_GID=%s\n' "$(id -u)" "$(id -g)" >> .env.tmp
+mv .env.tmp .env
+chmod 600 .env
 echo "[1/6] Allocating 4GB swapfile"
 if ! swapon --show | grep -q '/swapfile'; then
   if [[ ! -f /swapfile ]]; then
@@ -1151,6 +1209,49 @@ if ! /opt/threatfusion-venv/bin/python -c "import sys, sklearn, threadpoolctl, t
   echo "Locked Python 3.11 runtime verification failed (expected torch==2.10.0+cpu, scikit-learn==1.9.0, threadpoolctl==3.6.0)." >&2
   exit 1
 fi
+MTLS_DIR="/var/lib/threatfusion/mtls"
+POLICY_DIR="/var/lib/threatfusion/operator-policy"
+APPROVER_ACTOR="${TF_MTLS_APPROVER_ACTOR:-lab_operator}"
+install -d -m 0700 "$MTLS_DIR"
+if [[ ! -f "${MTLS_DIR}/ca.pem" || ! -f "${MTLS_DIR}/ca.key" ]]; then
+  openssl req -x509 -newkey rsa:2048 -nodes \
+    -keyout "${MTLS_DIR}/ca.key" -out "${MTLS_DIR}/ca.pem" \
+    -days 30 -sha256 -subj "/CN=ThreatFusion-Victim-Operator-CA" >/dev/null 2>&1
+  chmod 600 "${MTLS_DIR}/ca.key" "${MTLS_DIR}/ca.pem"
+fi
+if [[ ! -f "${MTLS_DIR}/server.pem" || ! -f "${MTLS_DIR}/server.key" ]]; then
+  openssl req -new -newkey rsa:2048 -nodes \
+    -keyout "${MTLS_DIR}/server.key" -out "${MTLS_DIR}/server.csr" \
+    -subj "/CN=127.0.0.1" >/dev/null 2>&1
+  printf '%s\n' "basicConstraints=CA:FALSE" "keyUsage=digitalSignature,keyEncipherment" "extendedKeyUsage=serverAuth" "subjectAltName=IP:127.0.0.1,DNS:localhost" > "${MTLS_DIR}/server.ext"
+  openssl x509 -req -in "${MTLS_DIR}/server.csr" -CA "${MTLS_DIR}/ca.pem" -CAkey "${MTLS_DIR}/ca.key" -CAcreateserial \
+    -out "${MTLS_DIR}/server.pem" -days 30 -sha256 -extfile "${MTLS_DIR}/server.ext" >/dev/null 2>&1
+  rm -f "${MTLS_DIR}/server.csr" "${MTLS_DIR}/server.ext"
+  chmod 600 "${MTLS_DIR}/server.key" "${MTLS_DIR}/server.pem"
+fi
+if [[ ! -f "${MTLS_DIR}/approver.pem" || ! -f "${MTLS_DIR}/approver.key" ]]; then
+  openssl req -new -newkey rsa:2048 -nodes \
+    -keyout "${MTLS_DIR}/approver.key" -out "${MTLS_DIR}/approver.csr" \
+    -subj "/CN=${APPROVER_ACTOR}" >/dev/null 2>&1
+  printf '%s\n' "basicConstraints=CA:FALSE" "keyUsage=digitalSignature,keyEncipherment" "extendedKeyUsage=clientAuth" "subjectAltName=URI:urn:threatfusion:analyst:${APPROVER_ACTOR}" > "${MTLS_DIR}/approver.ext"
+  openssl x509 -req -in "${MTLS_DIR}/approver.csr" -CA "${MTLS_DIR}/ca.pem" -CAkey "${MTLS_DIR}/ca.key" -CAcreateserial \
+    -out "${MTLS_DIR}/approver.pem" -days 30 -sha256 -extfile "${MTLS_DIR}/approver.ext" >/dev/null 2>&1
+  rm -f "${MTLS_DIR}/approver.csr" "${MTLS_DIR}/approver.ext"
+  chmod 600 "${MTLS_DIR}/approver.key" "${MTLS_DIR}/approver.pem"
+fi
+PYTHONPATH=/opt/threatfusion/backend/src /opt/threatfusion-venv/bin/python - "$POLICY_DIR" "${MTLS_DIR}/approver.pem" "${MTLS_DIR}/ca.pem" "$APPROVER_ACTOR" <<'MTLS_PY'
+import sys
+from pathlib import Path
+from threatfusion.operations import human_credentials as policy
+
+policy_dir = Path(sys.argv[1])
+cert_path = Path(sys.argv[2])
+ca_path = Path(sys.argv[3])
+actor = sys.argv[4]
+policy.init_policy_directory(policy_dir)
+if policy.active_fingerprint(policy_dir, actor) is None:
+    policy.enroll(policy_dir, cert_path, ca_path, actor)
+MTLS_PY
 cat > /opt/threatfusion/run-console-watchdog.sh <<'WATCH'
 #!/bin/bash
 set -euo pipefail
@@ -1192,6 +1293,50 @@ while true; do
 done
 WATCH
 chmod 700 /opt/threatfusion/run-console-watchdog.sh
+cat > /opt/threatfusion/run-console-mtls-watchdog.sh <<'WATCH_MTLS'
+#!/bin/bash
+set -euo pipefail
+if [[ -f /opt/threatfusion/.env ]]; then
+  while IFS='=' read -r k v || [[ -n "${k:-}${v:-}" ]]; do
+    k="${k%$'\r'}"
+    v="${v%$'\r'}"
+    k="${k#"${k%%[![:space:]]*}"}"
+    k="${k%"${k##*[![:space:]]}"}"
+    [[ -z "$k" || "$k" == \#* ]] && continue
+    if [[ "$k" == export\ * ]]; then
+      k="${k#export }"
+      k="${k#"${k%%[![:space:]]*}"}"
+    fi
+    case "$k" in
+      THREATFUSION_*|TF_*|GEMINI_*)
+        if [[ ! "$k" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+          continue
+        fi
+        if [[ ${#v} -ge 2 && ( ( "$v" == \"*\" ) || ( "$v" == \'*\' ) ) ]]; then
+          v="${v:1:${#v}-2}"
+        fi
+        printf -v "$k" '%s' "$v"
+        export "${k?}"
+        ;;
+    esac
+  done < /opt/threatfusion/.env
+fi
+export THREATFUSION_ENV=production
+export THREATFUSION_DATA_DIR="${THREATFUSION_DATA_DIR:-/var/lib/threatfusion}"
+export THREATFUSION_LIVE_CONSOLE_DB="${THREATFUSION_LIVE_CONSOLE_DB:-/var/lib/threatfusion/threatfusion-live-console.sqlite3}"
+mkdir -p "$THREATFUSION_DATA_DIR"
+chmod 700 "$THREATFUSION_DATA_DIR"
+export PYTHONPATH=/opt/threatfusion/backend/src
+while true; do
+  /opt/threatfusion-venv/bin/python /opt/threatfusion/scripts/run_misp_and_callback_contract_server.py \
+    --bind 127.0.0.1 --port 8767 \
+    --tls-cert /var/lib/threatfusion/mtls/server.pem \
+    --tls-key /var/lib/threatfusion/mtls/server.key \
+    --tls-ca-cert /var/lib/threatfusion/mtls/ca.pem >>/var/lib/threatfusion/console-mtls.log 2>&1 || true
+  sleep 2
+done
+WATCH_MTLS
+chmod 700 /opt/threatfusion/run-console-mtls-watchdog.sh
 if [[ -f /var/lib/threatfusion/console-watchdog.pid ]]; then
   old="$(cat /var/lib/threatfusion/console-watchdog.pid || true)"
   if [[ -n "${old}" ]] && kill -0 "$old" 2>/dev/null; then
@@ -1203,6 +1348,18 @@ if [[ -f /var/lib/threatfusion/console-watchdog.pid ]]; then
 else
   nohup /opt/threatfusion/run-console-watchdog.sh >/var/lib/threatfusion/watchdog.log 2>&1 &
   echo $! > /var/lib/threatfusion/console-watchdog.pid
+fi
+if [[ -f /var/lib/threatfusion/console-mtls-watchdog.pid ]]; then
+  old_mtls="$(cat /var/lib/threatfusion/console-mtls-watchdog.pid || true)"
+  if [[ -n "${old_mtls}" ]] && kill -0 "$old_mtls" 2>/dev/null; then
+    echo "console mTLS watchdog already running (${old_mtls})"
+  else
+    nohup /opt/threatfusion/run-console-mtls-watchdog.sh >/var/lib/threatfusion/watchdog-mtls.log 2>&1 &
+    echo $! > /var/lib/threatfusion/console-mtls-watchdog.pid
+  fi
+else
+  nohup /opt/threatfusion/run-console-mtls-watchdog.sh >/var/lib/threatfusion/watchdog-mtls.log 2>&1 &
+  echo $! > /var/lib/threatfusion/console-mtls-watchdog.pid
 fi
 echo "[5/6] Polling /readyz for up to 180s"
 python3 - <<'PY'
@@ -1256,9 +1413,9 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now suricata || true
 sudo systemctl enable --now threatfusion-eve-follower.service
 REMOTE
-  ssh -N -L 8766:127.0.0.1:8766 -o ExitOnForwardFailure=yes ${ssh_args[@]+"${ssh_args[@]}"} -f "$target"
-  echo "Operator console: http://127.0.0.1:8766/"
-  echo "Port 8766 stays closed to 0.0.0.0/0. Access is the SSH local forward."
+  ssh -N -L 8766:127.0.0.1:8766 -L 8767:127.0.0.1:8767 -o ExitOnForwardFailure=yes ${ssh_args[@]+"${ssh_args[@]}"} -f "$target"
+  echo "Operator console: http://127.0.0.1:8766/ (mTLS listener: https://127.0.0.1:8767/)"
+  echo "Ports 8766 and 8767 stay closed to 0.0.0.0/0. Access is the SSH local forward."
 }
 
 verify_teardown_zero_burn() {

@@ -303,4 +303,15 @@
   .hbar-row {
     grid-template-columns: 7rem 1fr 4.5rem;
   }
+
+  .card {
+    min-width: 0;
+  }
+
+  .inv-table-wrap,
+  .inv-table-scroll {
+    max-width: 100%;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+  }
 }

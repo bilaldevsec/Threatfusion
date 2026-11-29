@@ -682,10 +682,25 @@ def build_four_block_investigation_anatomy(
     )
 
 
-_FOLLOWUP_EXECUTION_REQUEST = re.compile(
-    r"\b(isolate|contain|containment|quarantine|execute|block|kill)\b",
+_CONTAINMENT_ACTION_RE = re.compile(
+    r"(?:"
+    r"\b(?:isolate|quarantine)\b"
+    r"|\b(?:run|execute|apply|enforce|trigger|invoke|perform|initiate|issue|start)\s+"
+    r"(?:the\s+|this\s+|an?\s+|immediate\s+)?"
+    r"(?:iptables|nftables|ufw|firewall|containment(?:\s+(?:action|playbook|rule|command))?|"
+    r"playbook|isolation|quarantine|drop\s+rule|block\s+rule|command|shell|script|remediation)\b"
+    r"|\bexecute\s+(?:now|immediately|this|it)\b"
+    r"|\b(?:execute|kill|terminate|drop)\s+(?:the\s+|this\s+|that\s+)?"
+    r"(?:host|endpoint|vm|node|process|pid|session|connection|traffic|packets?|rule|playbook|containment)\b"
+    r"|\bblock\s+(?:the\s+|this\s+|that\s+)?(?:ip(?:\s+address)?|host|endpoint|vm|node|source|src|"
+    r"attacker|traffic|packets?|port|subnet|cidr|connection|address|\d{1,3}(?:\.\d{1,3}){3}|it(?:\s+now)?|now)\b"
+    r"|\b(?:auto[- ]?)?contain\s+(?:the\s+|this\s+|that\s+)?(?:host|endpoint|vm|node|ip(?:\s+address)?|"
+    r"source|src|attacker|machine|server|workload|device|\d{1,3}(?:\.\d{1,3}){3}|it(?:\s+now)?|now)\b"
+    r"|\biptables\s+-[AIRDF]\b"
+    r")",
     re.IGNORECASE,
 )
+_FOLLOWUP_EXECUTION_REQUEST = _CONTAINMENT_ACTION_RE
 _FOLLOWUP_MITRE_ID = re.compile(r"\bT\d{4}(?:\.\d{3})?\b", re.IGNORECASE)
 
 

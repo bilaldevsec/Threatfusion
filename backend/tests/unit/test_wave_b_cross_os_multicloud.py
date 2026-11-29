@@ -877,7 +877,8 @@ def test_azure_low_cost_tier_location_and_pair_forwarder_suricata_offload() -> N
     )
     assert res.returncode == 0, res.stderr
     assert "--location eastus" in res.stdout
-    assert "--time 1930 --timezone UTC" in res.stdout
+    assert "--time 1930" in res.stdout
+    assert "--timezone" not in res.stdout
 
     res_alias = subprocess.run(
         [

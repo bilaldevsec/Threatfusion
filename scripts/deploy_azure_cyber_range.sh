@@ -193,10 +193,14 @@ provision_range() {
     --name "$SUBNET" \
     --network-security-group "$NSG"
   local -a disk_args=()
+  local -a ssh_key_args=(--generate-ssh-keys)
   local victim_image="${VICTIM_IMAGE:-$IMAGE}"
   local attacker_image="${ATTACKER_IMAGE:-$IMAGE}"
   if [[ -n "$OS_DISK_GB" ]]; then
     disk_args+=(--os-disk-size-gb "$OS_DISK_GB" --storage-sku "$STORAGE_SKU")
+  fi
+  if [[ -n "${AZURE_SSH_KEY_FILE:-}" && ( "$DRY_RUN" -eq 1 || -f "${AZURE_SSH_KEY_FILE}" ) ]]; then
+    ssh_key_args=(--ssh-key-values "$AZURE_SSH_KEY_FILE")
   fi
   run az vm create \
     --resource-group "$RG" \
@@ -204,7 +208,7 @@ provision_range() {
     --image "$victim_image" \
     --size "$VICTIM_SIZE" \
     --admin-username "$ADMIN_USER" \
-    --generate-ssh-keys \
+    "${ssh_key_args[@]}" \
     --vnet-name "$VNET" \
     --subnet "$SUBNET" \
     --nsg "$NSG" \
@@ -217,7 +221,7 @@ provision_range() {
     --image "$attacker_image" \
     --size "$ATTACKER_SIZE" \
     --admin-username "$ADMIN_USER" \
-    --generate-ssh-keys \
+    "${ssh_key_args[@]}" \
     --vnet-name "$VNET" \
     --subnet "$SUBNET" \
     --nsg "$NSG" \
@@ -235,8 +239,7 @@ schedule_student_shutdown() {
   run az vm auto-shutdown \
     --resource-group "$RG" \
     --name "$name" \
-    --time "${AZURE_AUTO_SHUTDOWN_UTC:-2100}" \
-    --timezone "UTC"
+    --time "${AZURE_AUTO_SHUTDOWN_UTC:-2100}"
 }
 
 deallocate_range() {
@@ -794,6 +797,10 @@ create_live_vm_if_missing() {
   local vm_size="$3"
   local image="$4"
   local status
+  local -a ssh_key_args=(--generate-ssh-keys)
+  if [[ -n "${AZURE_SSH_KEY_FILE:-}" && ( "${DRY_RUN:-0}" -eq 1 || -f "${AZURE_SSH_KEY_FILE}" ) ]]; then
+    ssh_key_args=(--ssh-key-values "$AZURE_SSH_KEY_FILE")
+  fi
   if [[ "$DRY_RUN" -eq 0 ]] && az vm show --resource-group "$RG" --name "$name" >/dev/null 2>&1; then
     echo "VM $name already exists in $RG; leaving it in place."
     return 0
@@ -805,7 +812,7 @@ create_live_vm_if_missing() {
     --image "$image" \
     --size "$vm_size" \
     --admin-username "$LIVE_ADMIN_USER" \
-    --generate-ssh-keys \
+    "${ssh_key_args[@]}" \
     --vnet-name "$LIVE_VNET" \
     --subnet "$LIVE_SUBNET" \
     --nsg "$LIVE_NSG" \
@@ -863,12 +870,11 @@ create_both_live_vms() {
 
 schedule_utc_shutdown() {
   local name="$1"
-  # 21:00 UTC == 02:00 PKT.
+  # 21:00 UTC == 02:00 PKT (`az vm auto-shutdown --time` uses UTC directly).
   run az vm auto-shutdown \
     --resource-group "$RG" \
     --name "$name" \
-    --time "${AZURE_AUTO_SHUTDOWN_UTC:-${AUTO_SHUTDOWN_UTC:-2100}}" \
-    --timezone "UTC"
+    --time "${AZURE_AUTO_SHUTDOWN_UTC:-${AUTO_SHUTDOWN_UTC:-2100}}"
 }
 
 write_azure_portal_state() {

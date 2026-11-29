@@ -37,6 +37,7 @@ from threatfusion.advisory.chromadb_mitre_rag import (
     CANONICAL_MITRE_AND_PLAYBOOK_CORPUS,
     ChromaDbMitrePlaybookRag,
 )
+from threatfusion.advisory.explanation_engine import _CONTAINMENT_ACTION_RE
 from threatfusion.db.sqlite_permissions import (
     connect_sqlite_readonly,
     ensure_secure_parent_dir,
@@ -63,10 +64,7 @@ from threatfusion.soar.playbook_ledger import (
 UTC = timezone.utc
 
 
-_CONTAINMENT_REQUEST = re.compile(
-    r"\b(isolate|contain|containment|quarantine|execute|block|kill)\b",
-    re.IGNORECASE,
-)
+_CONTAINMENT_REQUEST = _CONTAINMENT_ACTION_RE
 _SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
 _FLOW_EXTRA_COLUMNS: tuple[tuple[str, str], ...] = (
     ("campaign_id", "TEXT"),
@@ -139,12 +137,12 @@ def _connect(db_path: Path) -> sqlite3.Connection:
     except FileNotFoundError:
         precreate_sqlite_0600(db_path)
     with scoped_umask_077():
-        conn = sqlite3.connect(str(db_path), timeout=5.0)
+        conn = sqlite3.connect(str(db_path), timeout=15.0)
         conn.row_factory = sqlite3.Row
         with _SCHEMA_LOCK:
             previous = conn.isolation_level
             conn.isolation_level = None
-            conn.execute("PRAGMA busy_timeout = 5000")
+            conn.execute("PRAGMA busy_timeout = 15000")
             conn.execute("PRAGMA journal_mode=WAL")
             conn.isolation_level = previous
             conn.execute("PRAGMA synchronous=NORMAL")
@@ -7473,6 +7471,10 @@ AZURE_LOCAL_CONTAINMENT_BADGE = (
     "CONTAINMENT APPLIED — Source 172.29.0.10 blocked at Azure & Local firewall "
     "(iptables DROP active)."
 )
+AZURE_HOST_CONTAINMENT_BADGE = (
+    "CONTAINMENT APPLIED — Source 172.29.0.10 blocked at Azure Victim host firewall "
+    "(iptables DROP active)."
+)
 _AZURE_ISOLATE_REMOTE = (
     "sudo iptables -C INPUT -s 172.29.0.10 -j DROP 2>/dev/null "
     "|| sudo iptables -I INPUT 1 -s 172.29.0.10 -j DROP"
@@ -7720,12 +7722,23 @@ def apply_azure_kernel_isolation(action: str, *, state_path: Path | None = None)
             "reason": "azure_ssh_unreachable",
         }
     applied = completed.returncode == 0
+    if action == "rollback":
+        reason = "azure_kernel_rule_removed" if applied else "azure_ssh_unreachable"
+    elif action == "probe":
+        if applied:
+            reason = "azure_kernel_rule_present"
+        elif completed.returncode == 1:
+            reason = "azure_kernel_rule_absent"
+        else:
+            reason = "azure_ssh_unreachable"
+    else:
+        reason = "azure_kernel_rule_present" if applied else "azure_ssh_unreachable"
     return {
         "attempted": True,
         "applied": applied,
         "victim_public_ip": public_ip,
         "returncode": completed.returncode,
-        "reason": "azure_kernel_rule_present" if applied else "azure_ssh_unreachable",
+        "reason": reason,
     }
 
 
@@ -7804,6 +7817,23 @@ def _attach_azure_kernel(result: dict[str, Any], azure_kernel: Mapping[str, Any]
         return
     result["azure_kernel"] = dict(azure_kernel)
     if azure_kernel.get("applied") is True and result.get("reason") == "containment_applied":
+        topology = str(azure_kernel.get("topology") or "")
+        if topology in {"azure_host_iptables", "azure_ssh"}:
+            result["firewall_scope"] = "azure"
+            result["containment_badge"] = AZURE_HOST_CONTAINMENT_BADGE
+            result["reachability_probe"] = {
+                "local_drop_active": False,
+                "azure_drop_active": True,
+                "local_reachable": None,
+                "azure_reachable": False,
+                "badge": AZURE_HOST_CONTAINMENT_BADGE,
+                "status": "blocked_azure",
+                "firewall_scope": "azure",
+                "src_ip": RANGE_CONTAINMENT_SOURCE,
+                "dst_ip": RANGE_VICTIM_ADDRESS,
+                "azure_victim_public_ip": str(azure_kernel.get("victim_public_ip") or ""),
+            }
+            return
         result["firewall_scope"] = "azure_and_local"
         result["containment_badge"] = AZURE_LOCAL_CONTAINMENT_BADGE
         result["reachability_probe"] = {
@@ -7820,8 +7850,187 @@ def _attach_azure_kernel(result: dict[str, Any], azure_kernel: Mapping[str, Any]
         }
 
 
+def azure_host_iptables_argv(action: str) -> tuple[str, ...]:
+    """Non-interactive host iptables argv for an Azure Victim VM."""
+    from threatfusion.operations.commercial_hardening import assert_isolation_command_safe
+
+    source = f"{assert_isolation_command_safe(RANGE_CONTAINMENT_SOURCE)}/32"
+    if action == "status":
+        return ("sudo", "-n", "iptables", "-S", "INPUT")
+    if action in {"drop_check", "probe"}:
+        return ("sudo", "-n", "iptables", "-C", "INPUT", "-s", source, "-j", "DROP")
+    if action == "drop":
+        return ("sudo", "-n", "iptables", "-I", "INPUT", "1", "-s", source, "-j", "DROP")
+    if action == "rollback":
+        return ("sudo", "-n", "iptables", "-D", "INPUT", "-s", source, "-j", "DROP")
+    raise ValueError(action)
+
+
+def _run_azure_host_iptables_action(action: str) -> dict[str, Any]:
+    import subprocess
+
+    try:
+        if action == "status":
+            completed = subprocess.run(
+                azure_host_iptables_argv("status"),
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            return {"running": completed.returncode == 0, "topology": "azure_host_iptables"}
+        if action == "drop":
+            present = subprocess.run(
+                azure_host_iptables_argv("drop_check"),
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            if present.returncode != 0:
+                inserted = subprocess.run(
+                    azure_host_iptables_argv("drop"),
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=False,
+                )
+                if inserted.returncode != 0:
+                    return {"applied": False, "topology": "azure_host_iptables"}
+            return {
+                "applied": True,
+                "topology": "azure_host_iptables",
+                "azure_kernel": {
+                    "attempted": True,
+                    "applied": True,
+                    "topology": "azure_host_iptables",
+                    "reason": "azure_kernel_rule_present",
+                },
+            }
+        if action == "rollback":
+            present = subprocess.run(
+                azure_host_iptables_argv("drop_check"),
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            stderr_l = (present.stderr or "").lower()
+            if present.returncode == 1 and (
+                "bad rule" in stderr_l
+                or "no chain" in stderr_l
+                or "does a matching rule exist" in stderr_l
+            ):
+                return {
+                    "removed": True,
+                    "topology": "azure_host_iptables",
+                    "azure_kernel": {
+                        "attempted": True,
+                        "applied": True,
+                        "topology": "azure_host_iptables",
+                        "reason": "azure_kernel_rule_removed",
+                    },
+                }
+            removed = subprocess.run(
+                azure_host_iptables_argv("rollback"),
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            ok = removed.returncode == 0
+            return {
+                "removed": ok,
+                "topology": "azure_host_iptables",
+                "azure_kernel": {
+                    "attempted": True,
+                    "applied": ok,
+                    "topology": "azure_host_iptables",
+                    "reason": "azure_kernel_rule_removed" if ok else "azure_iptables_failed",
+                },
+            }
+        if action == "probe":
+            probed = subprocess.run(
+                azure_host_iptables_argv("probe"),
+                capture_output=True,
+                text=True,
+                timeout=8,
+                check=False,
+            )
+            if probed.returncode == 0:
+                return {"reachable": False, "topology": "azure_host_iptables"}
+            if probed.returncode == 1 and "sudo:" not in (probed.stderr or "").lower():
+                return {"reachable": True, "topology": "azure_host_iptables"}
+            return {
+                "reachable": None,
+                "error": "azure_iptables_probe_failed",
+                "topology": "azure_host_iptables",
+            }
+    except (OSError, subprocess.TimeoutExpired, subprocess.SubprocessError):
+        if action == "status":
+            return {"running": False, "error": "range_subprocess_failed"}
+        if action == "drop":
+            return {"applied": False, "error": "range_subprocess_failed"}
+        if action == "rollback":
+            return {"removed": False, "error": "range_subprocess_failed"}
+        if action == "probe":
+            return {"reachable": None, "error": "range_subprocess_failed"}
+        raise
+    raise ValueError(action)
+
+
+def _run_azure_ssh_action(action: str) -> dict[str, Any]:
+    if action == "status":
+        if _azure_live_actions_suppressed():
+            return {"running": False, "topology": "azure_ssh"}
+        ip = read_azure_victim_public_ip()
+        return {"running": bool(ip), "topology": "azure_ssh", "victim_public_ip": ip}
+    if action == "drop":
+        res = dict(apply_azure_kernel_isolation("isolate"))
+        res["topology"] = "azure_ssh"
+        return {
+            "applied": bool(res.get("applied")),
+            "topology": "azure_ssh",
+            "azure_kernel": res,
+        }
+    if action == "rollback":
+        res = dict(apply_azure_kernel_isolation("rollback"))
+        res["topology"] = "azure_ssh"
+        return {
+            "removed": bool(res.get("applied")),
+            "topology": "azure_ssh",
+            "azure_kernel": res,
+        }
+    if action == "probe":
+        res = dict(apply_azure_kernel_isolation("probe"))
+        res["topology"] = "azure_ssh"
+        reason = str(res.get("reason") or "")
+        if res.get("applied") is True:
+            return {"reachable": False, "topology": "azure_ssh", "azure_kernel": res}
+        if reason == "azure_kernel_rule_absent":
+            return {"reachable": True, "topology": "azure_ssh", "azure_kernel": res}
+        return {
+            "reachable": None,
+            "error": reason or "azure_ssh_unreachable",
+            "topology": "azure_ssh",
+            "azure_kernel": res,
+        }
+    raise ValueError(action)
+
+
+def _azure_ssh_fallback_available() -> bool:
+    return not _azure_live_actions_suppressed() and bool(read_azure_victim_public_ip())
+
+
 def _run_range_action(action: str) -> dict[str, Any]:
     import subprocess
+
+    if os.environ.get("THREATFUSION_AZURE_HOST_IPTABLES") == "1":
+        return _run_azure_host_iptables_action(action)
+    if os.environ.get("THREATFUSION_CLOUD_PROVIDER", "").strip().lower() == "azure":
+        if _azure_ssh_fallback_available():
+            return _run_azure_ssh_action(action)
+        return _run_azure_host_iptables_action(action)
 
     try:
         if action == "status":
@@ -7832,7 +8041,10 @@ def _run_range_action(action: str) -> dict[str, Any]:
                 timeout=10,
                 check=False,
             )
-            return {"running": completed.returncode == 0 and completed.stdout.strip() == "true"}
+            running = completed.returncode == 0 and completed.stdout.strip() == "true"
+            if not running and _azure_ssh_fallback_available():
+                return _run_azure_ssh_action("status")
+            return {"running": running}
         if action == "drop":
             present = subprocess.run(
                 range_docker_argv("drop_check"),
@@ -7850,6 +8062,8 @@ def _run_range_action(action: str) -> dict[str, Any]:
                     check=False,
                 )
                 if inserted.returncode != 0:
+                    if _azure_ssh_fallback_available():
+                        return _run_azure_ssh_action("drop")
                     return {"applied": False}
             return {
                 "applied": True,
@@ -7863,6 +8077,8 @@ def _run_range_action(action: str) -> dict[str, Any]:
                 timeout=10,
                 check=False,
             )
+            if removed.returncode != 0 and _azure_ssh_fallback_available():
+                return _run_azure_ssh_action("rollback")
             return {
                 "removed": removed.returncode == 0,
                 "azure_kernel": _azure_kernel_alongside_local("rollback"),
@@ -7875,8 +8091,12 @@ def _run_range_action(action: str) -> dict[str, Any]:
                 timeout=8,
                 check=False,
             )
+            if probed.returncode != 0 and _azure_ssh_fallback_available():
+                return _run_azure_ssh_action("probe")
             return {"reachable": probed.returncode == 0}
     except (OSError, subprocess.TimeoutExpired, subprocess.SubprocessError):
+        if _azure_ssh_fallback_available():
+            return _run_azure_ssh_action(action)
         if action == "status":
             return {"running": False, "error": "range_subprocess_failed"}
         if action == "drop":
@@ -8356,7 +8576,15 @@ def _rollback_range_source_work(
     )
     azure_kernel = rolled.get("azure_kernel")
     azure_removed = isinstance(azure_kernel, Mapping) and azure_kernel.get("applied") is True
-    firewall_scope = "azure_and_local" if azure_removed else "local"
+    topology = str(
+        (azure_kernel.get("topology") if isinstance(azure_kernel, Mapping) else "")
+        or rolled.get("topology")
+        or ""
+    )
+    if topology in {"azure_host_iptables", "azure_ssh"}:
+        firewall_scope = "azure"
+    else:
+        firewall_scope = "azure_and_local" if azure_removed else "local"
     restored = {
         "schema_version": "live_range_containment_v1",
         "evidence_state": "verified",
@@ -8374,6 +8602,11 @@ def _rollback_range_source_work(
         restored["rollback_notice"] = (
             "CONTAINMENT ROLLED BACK — Firewall block on 172.29.0.10 "
             "removed from Azure & Local firewall."
+        )
+    elif firewall_scope == "azure":
+        restored["rollback_notice"] = (
+            "CONTAINMENT ROLLED BACK — Firewall block on 172.29.0.10 "
+            "removed from Azure Victim host firewall."
         )
     if isinstance(azure_kernel, Mapping):
         restored["azure_kernel"] = dict(azure_kernel)

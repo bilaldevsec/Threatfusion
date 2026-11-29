@@ -33,7 +33,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.contract
-    image: threatfusion-contract-runtime:3.11.10-slim
+    image: threatfusion-contract-misp:3.11.10-slim
     container_name: threatfusion_misp_connector
     restart: unless-stopped
     entrypoint: ["/bin/sh", "/app/docker/contract-entrypoint.sh"]
@@ -41,6 +41,7 @@ services:
     environment:
       - THREATFUSION_MISP_API_KEY=${THREATFUSION_MISP_API_KEY:?required}
       - THREATFUSION_SOAR_HMAC_SECRET=${THREATFUSION_SOAR_HMAC_SECRET:?required}
+      - THREATFUSION_ALLOWED_HOSTS=misp-connector,threatfusion-callback,172.28.0.10,172.28.0.11
       - PYTHONPATH=/app/backend/src
       - THREATFUSION_PYDEPS=/opt/tf-pydeps
     ports:
@@ -64,14 +65,17 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.contract
-    image: threatfusion-contract-runtime:3.11.10-slim
+    image: threatfusion-contract-callback:3.11.10-slim
+    user: "${THREATFUSION_UID:-1000}:${THREATFUSION_GID:-1000}"
     container_name: threatfusion_callback
     restart: unless-stopped
     entrypoint: ["/bin/sh", "/app/docker/contract-entrypoint.sh"]
-    command: python /app/scripts/run_misp_and_callback_contract_server.py --port 8443 --bind 172.28.0.11 --soar-db-path /app/data/soar.sqlite3
+    command: python /app/scripts/run_misp_and_callback_contract_server.py --port 8443 --bind 172.28.0.11 --soar-db-path ${THREATFUSION_CONTAINER_SOAR_DB_PATH:-/app/data/soar.sqlite3}
     environment:
       - THREATFUSION_SOAR_HMAC_SECRET=${THREATFUSION_SOAR_HMAC_SECRET:?required}
-      - THREATFUSION_SOAR_LEDGER_DB_PATH=${THREATFUSION_SOAR_LEDGER_DB_PATH:-/app/data/soar.sqlite3}
+      - THREATFUSION_MISP_API_KEY=${THREATFUSION_MISP_API_KEY:?required}
+      - THREATFUSION_SOAR_LEDGER_DB_PATH=${THREATFUSION_CONTAINER_SOAR_DB_PATH:-/app/data/soar.sqlite3}
+      - THREATFUSION_ALLOWED_HOSTS=misp-connector,threatfusion-callback,172.28.0.10,172.28.0.11
       - PYTHONPATH=/app/backend/src
       - THREATFUSION_PYDEPS=/opt/tf-pydeps
     ports:
@@ -79,7 +83,7 @@ services:
     volumes:
       - ../scripts:/app/scripts:ro
       - ../backend/src:/app/backend/src:ro
-      - ../data:/app/data
+      - ${THREATFUSION_CALLBACK_DATA_DIR:-../data}:/app/data
       - ./contract-entrypoint.sh:/app/docker/contract-entrypoint.sh:ro
       - tf_contract_pydeps:/opt/tf-pydeps
     healthcheck:
@@ -116,6 +120,7 @@ services:
     image: n8nio/n8n:1.68.0
     container_name: threatfusion_n8n
     restart: unless-stopped
+    entrypoint: ["/bin/sh", "/data/start-soc-workflow.sh"]
     environment:
       - N8N_BASIC_AUTH_ACTIVE=true
       - N8N_BASIC_AUTH_USER=${THREATFUSION_N8N_USER:?required}
@@ -123,6 +128,9 @@ services:
       - THREATFUSION_SOAR_HMAC_SECRET=${THREATFUSION_SOAR_HMAC_SECRET:?required}
       - THREATFUSION_THEHIVE_API_KEY=${THREATFUSION_THEHIVE_API_KEY:?required}
       - THREATFUSION_MISP_API_KEY=${THREATFUSION_MISP_API_KEY:?required}
+      - THREATFUSION_CONTRACT_BASE_URL=${THREATFUSION_CONTRACT_BASE_URL:-http://threatfusion-callback:8443}
+      - NODE_FUNCTION_ALLOW_BUILTIN=crypto
+      - N8N_BLOCK_ENV_ACCESS_IN_NODE=false
       - N8N_HOST=127.0.0.1
       - N8N_PORT=5678
       - N8N_PROTOCOL=http
@@ -132,6 +140,7 @@ services:
       - "127.0.0.1:5678:5678"
     volumes:
       - ./n8n/workflows:/data/workflows:ro
+      - ./n8n/start-soc-workflow.sh:/data/start-soc-workflow.sh:ro
     depends_on:
       - chromadb
       - misp-connector

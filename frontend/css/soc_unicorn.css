@@ -1721,7 +1721,13 @@ label[for="shiftHandoffNote"] {
 }
 
 .inv-table-wrap {
-  overflow: auto;
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: visible;
+  -webkit-overflow-scrolling: touch;
   border: 1px solid var(--border-hairline, rgba(255, 255, 255, 0.08));
   border-radius: 8px;
   background: var(--bg-surface-1, #0f1219);
@@ -1729,6 +1735,7 @@ label[for="shiftHandoffNote"] {
 
 .inv-table {
   width: 100%;
+  min-width: 720px;
   border-collapse: collapse;
   font-variant-numeric: tabular-nums;
 }
@@ -2667,6 +2674,12 @@ button.tier3-only {
   .hunter-intent-row {
     grid-template-columns: 1fr !important;
   }
+  .soc-view,
+  .card,
+  .inv-table-wrap {
+    min-width: 0;
+    max-width: 100%;
+  }
 }
 
 @media (max-width: 720px) {
@@ -2899,7 +2912,100 @@ html, body {
 .card table th,
 .card table td {
   white-space: normal;
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
+}
+
+.card .inv-table {
+  min-width: 720px;
+}
+
+.card .inv-table th,
+.card .inv-table td {
+  white-space: nowrap;
+  overflow-wrap: normal;
+  word-break: normal;
+}
+
+#investigationsQueueTable {
+  min-width: 860px;
+}
+
+#investigationsQueueTable th:nth-child(1),
+#investigationsQueueTable td:nth-child(1) {
+  min-width: 82px;
+}
+
+#investigationsQueueTable th:nth-child(2),
+#investigationsQueueTable td:nth-child(2) {
+  min-width: 120px;
+}
+
+#investigationsQueueTable th:nth-child(3),
+#investigationsQueueTable td:nth-child(3) {
+  min-width: 132px;
+}
+
+#investigationsQueueTable th:nth-child(4),
+#investigationsQueueTable td:nth-child(4) {
+  min-width: 180px;
+}
+
+#investigationsQueueTable th:nth-child(5),
+#investigationsQueueTable td:nth-child(5) {
+  min-width: 140px;
+}
+
+#investigationsQueueTable th:nth-child(6),
+#investigationsQueueTable td:nth-child(6) {
+  min-width: 100px;
+}
+
+#investigationsQueueTable th:nth-child(7),
+#investigationsQueueTable td:nth-child(7) {
+  min-width: 140px;
+}
+
+#huntingGuidesTable {
+  min-width: 760px;
+}
+
+#huntingGuidesTable th,
+#huntingGuidesTable td {
+  white-space: nowrap;
+  overflow-wrap: normal;
+  word-break: normal;
+}
+
+#huntingGuidesTable th:nth-child(1),
+#huntingGuidesTable td:nth-child(1) {
+  min-width: 240px;
+  white-space: normal;
+  overflow-wrap: break-word;
+}
+
+#huntingGuidesTable th:nth-child(2),
+#huntingGuidesTable td:nth-child(2) {
+  min-width: 88px;
+}
+
+#huntingGuidesTable th:nth-child(3),
+#huntingGuidesTable td:nth-child(3) {
+  min-width: 135px;
+}
+
+#huntingGuidesTable th:nth-child(4),
+#huntingGuidesTable td:nth-child(4) {
+  min-width: 90px;
+}
+
+#huntingGuidesTable th:nth-child(5),
+#huntingGuidesTable td:nth-child(5) {
+  min-width: 120px;
+}
+
+#huntingGuidesTable th:nth-child(6),
+#huntingGuidesTable td:nth-child(6) {
+  min-width: 96px;
 }
 
 .hunt-formats {

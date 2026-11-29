@@ -1964,3 +1964,138 @@ def test_draft_detection_rule_deduplicates_t1046_prefix_in_suricata_msg() -> Non
     suricata_vector = draft_from_vector["suricata"]
     assert 'msg:"THREATFUSION T1046 Network Service Discovery"' in suricata_vector
     assert "T1046 T1046" not in suricata_vector
+
+
+def test_js_harness_b04_benign_rf_confidence_and_b06_session_banner_reset() -> None:
+    """Verify B-04 Benign RF (1 - p) * 100 formatting and B-06 logout/login banner reset."""
+    _run_node_harness(r"""
+let activeRole = 'tier1_triage';
+const { doc, api } = buildConsoleSandbox({
+  csrfMetaToken: 'csrf-b04-b06',
+  fetchHandler: async (url) => {
+    if (url === '/api/rbac/login') {
+      return makeJsonResponse(200, {
+        authenticated: true,
+        actor_id: activeRole === 'tier1_triage' ? 'tier1_analyst' : 'lab_operator',
+        role: activeRole,
+        display_name: activeRole === 'tier1_triage' ? 'Tier-1 Analyst' : 'SOC Commander Approver',
+        csrf_token: 'csrf-' + activeRole
+      });
+    }
+    if (url === '/api/rbac/logout') {
+      return makeJsonResponse(200, { authenticated: false });
+    }
+    if (url === '/api/v1/live/notes') {
+      return makeJsonResponse(200, { evidence_state: 'verified', flow_id: 91 });
+    }
+    if (url === '/api/v1/live/campaigns') {
+      return makeJsonResponse(200, {
+        flow_count: 3,
+        campaign_count: 1,
+        incident_count: 0,
+        bridge_flow_count: 3,
+        campaigns: [{
+          campaign_id: 'cmp-b04',
+          member_count: 3,
+          flows: [
+            {
+              flow_id: 91,
+              decision: 'Benign',
+              rf_attack_probability: 0.0000145,
+              src_entity_id: '172.29.0.10',
+              dst_entity_id: '172.29.0.20',
+              service_or_port: '80',
+              flow_protocol: 'tcp',
+              case_title: 'INV-91 Benign HTTP'
+            },
+            {
+              flow_id: 92,
+              decision: 'Benign',
+              rf_attack_probability: 0.035,
+              src_entity_id: '172.29.0.10',
+              dst_entity_id: '172.29.0.20',
+              service_or_port: '443',
+              flow_protocol: 'tcp',
+              case_title: 'INV-92 Benign HTTPS'
+            },
+            {
+              flow_id: 107,
+              decision: 'Attack',
+              rf_attack_probability: 0.6807,
+              src_entity_id: '172.29.0.10',
+              dst_entity_id: '172.29.0.20',
+              service_or_port: '443',
+              flow_protocol: 'tcp',
+              case_title: 'INV-107 Attack TCP443'
+            }
+          ]
+        }],
+        incidents: []
+      });
+    }
+    return makeJsonResponse(200, {});
+  }
+});
+
+// B-04: Direct formatter & queue pill & #flowRfBadge & Forensic Drawer
+assert.strictEqual(api.formatRfDecisionPercent('Benign', 0.0000145), '100.0%');
+assert.strictEqual(api.formatRfDecisionPercent('Benign', 0.035), '96.5%');
+assert.strictEqual(api.formatRfDecisionPercent('Attack', 0.6807), '68.1%');
+assert.strictEqual(api.rfDecisionLabel({ decision: 'Benign', uncalibratedScore: 0.0000145 }), 'Benign 100.0%');
+assert.strictEqual(api.rfDecisionLabel({ decision: 'Benign', uncalibratedScore: 0.035 }), 'Benign 96.5%');
+assert.strictEqual(api.rfDecisionLabel({ decision: 'Attack', uncalibratedScore: 0.6807 }), 'Attack 68.1%');
+
+await api.refreshLiveCampaigns({ force: true });
+await flushMicrotasks();
+
+const queueRows = doc.getElementById('incidentQueueList').children;
+assert.strictEqual(queueRows.length, 3);
+const row91 = queueRows.find((r) => r.dataset.id === 'live_flow:91');
+const row92 = queueRows.find((r) => r.dataset.id === 'live_flow:92');
+const row107 = queueRows.find((r) => r.dataset.id === 'live_flow:107');
+assert(row91 && row92 && row107, 'expected queue rows 91, 92, and 107');
+assert(row91.innerHTML.includes('Benign 100.0%'), 'queue row 91 must display Benign 100.0%');
+assert(row92.innerHTML.includes('Benign 96.5%'), 'queue row 92 must display Benign 96.5%');
+assert(row107.innerHTML.includes('Attack 68.1%'), 'queue row 107 must display Attack 68.1%');
+
+// Select INV-91 (Benign 100.0%)
+row91.click();
+await flushMicrotasks();
+assert.strictEqual(doc.getElementById('flowRfBadge').textContent, 'Frozen RF Benign 100.0%');
+assert.strictEqual(doc.getElementById('inspectorScore').textContent, '0.0000');
+assert(doc.getElementById('forensicDrawer').innerHTML.includes('Sole Authority: Random Forest (100.0%)'));
+assert(doc.getElementById('forensicDrawer').innerHTML.includes('<b>RF Confidence:</b> 100.0%'));
+
+// Select INV-92 (Benign 96.5%)
+row92.click();
+await flushMicrotasks();
+assert.strictEqual(doc.getElementById('flowRfBadge').textContent, 'Frozen RF Benign 96.5%');
+assert(doc.getElementById('forensicDrawer').innerHTML.includes('Sole Authority: Random Forest (96.5%)'));
+
+// Select INV-107 (Attack 68.1%)
+row107.click();
+await flushMicrotasks();
+assert.strictEqual(doc.getElementById('flowRfBadge').textContent, 'Frozen RF Attack 68.1%');
+
+// B-06: Saving analyst note sets banner; logout & persona login switch must clear saved-note banner and input
+doc.getElementById('analystNoteText').value = 'Saved triage note from tier1';
+await api.saveLiveAnalystNote();
+assert(doc.getElementById('actionStatusBanner').textContent.includes('Analyst note saved'));
+assert.strictEqual(doc.getElementById('actionStatusBanner').getAttribute('data-evidence-state'), 'verified');
+
+await api.submitRbacLogout();
+assert.strictEqual(doc.getElementById('actionStatusBanner').textContent, 'No analyst action recorded yet.');
+assert.strictEqual(doc.getElementById('actionStatusBanner').getAttribute('data-evidence-state'), 'unavailable');
+assert.strictEqual(doc.getElementById('liveQueueStatus').textContent, 'Live queue has not been loaded.');
+assert.strictEqual(doc.getElementById('analystNoteText').value, '');
+assert.strictEqual(doc.getElementById('socToast').hidden, true);
+
+// Even if a banner appears while locked, switching persona login clears stale banners before hydrating
+doc.getElementById('actionStatusBanner').textContent = 'Stale note leak';
+doc.getElementById('actionStatusBanner').setAttribute('data-evidence-state', 'verified');
+activeRole = 'soc_approver';
+await api.submitRbacLogin(false);
+await flushMicrotasks();
+assert.strictEqual(doc.getElementById('actionStatusBanner').textContent, 'No analyst action recorded yet.');
+assert.strictEqual(doc.getElementById('actionStatusBanner').getAttribute('data-evidence-state'), 'unavailable');
+""")

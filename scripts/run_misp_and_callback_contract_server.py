@@ -61,6 +61,8 @@ _ALLOWED_HTTP_HOSTS = frozenset(
         "[::1]",
         "::1",
         "host.docker.internal",
+        "misp-connector",
+        "threatfusion-callback",
         "172.28.0.10",
         "172.28.0.11",
         "172.29.0.1",
@@ -553,6 +555,10 @@ class MispAndCallbackContractHandler(BaseHTTPRequestHandler):
         for name, value in security_headers(cache_no_store=cache_no_store):
             self.send_header(name, value)
 
+    def send_response(self, code: int, message: str | None = None) -> None:
+        self._response_started = True
+        super().send_response(code, message)
+
     def _send_json(
         self,
         status_code: int,
@@ -660,6 +666,26 @@ class MispAndCallbackContractHandler(BaseHTTPRequestHandler):
         return True
 
     def do_GET(self) -> None:
+        self._response_started = False
+        try:
+            self._handle_get()
+        except (BrokenPipeError, ConnectionResetError):
+            return
+        except Exception:
+            if not getattr(self, "_response_started", False):
+                try:
+                    self._send_json(
+                        503,
+                        {
+                            "error": "service_temporarily_unavailable",
+                            "evidence_state": "unavailable",
+                            "production_fusion_enabled": False,
+                        },
+                    )
+                except OSError:
+                    pass
+
+    def _handle_get(self) -> None:
         if self._rejected_host_header():
             return
         path = self.path.split("?")[0]
@@ -1470,6 +1496,26 @@ class MispAndCallbackContractHandler(BaseHTTPRequestHandler):
         self.send_error(501)
 
     def do_POST(self) -> None:
+        self._response_started = False
+        try:
+            self._handle_post()
+        except (BrokenPipeError, ConnectionResetError):
+            return
+        except Exception:
+            if not getattr(self, "_response_started", False):
+                try:
+                    self._send_json(
+                        503,
+                        {
+                            "error": "service_temporarily_unavailable",
+                            "evidence_state": "unavailable",
+                            "production_fusion_enabled": False,
+                        },
+                    )
+                except OSError:
+                    pass
+
+    def _handle_post(self) -> None:
         if self._rejected_host_header():
             return
         path = self.path.split("?")[0]
@@ -3549,7 +3595,9 @@ def build_argument_parser() -> argparse.ArgumentParser:
 class ThreatFusionThreadingHTTPServer(ThreadingHTTPServer):
     """Listen backlog above socketserver's default of 5 with per-thread TLS handshakes."""
 
-    request_queue_size = 128
+    request_queue_size = 256
+    daemon_threads = True
+    allow_reuse_address = True
     tls_enabled: bool = False
     tls_cert: str | None = None
     tls_ca_cert: str | None = None
@@ -3565,11 +3613,10 @@ class ThreatFusionThreadingHTTPServer(ThreadingHTTPServer):
                 except OSError:
                     pass
                 return
-            finally:
-                try:
-                    request.settimeout(None)
-                except OSError:
-                    pass
+        try:
+            request.settimeout(30.0)
+        except OSError:
+            pass
         super().process_request_thread(request, client_address)
 
 
