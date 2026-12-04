@@ -11981,6 +11981,60 @@ def _prevalence_hosts(rows: Sequence[Mapping[str, Any]]) -> int:
     return len(hosts)
 
 
+def _row_ae_loss(row: Mapping[str, Any], repo_root: Path) -> float | None:
+    raw = row.get("features_json")
+    parsed: Any = None
+    if isinstance(raw, str) and raw:
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            parsed = None
+    elif isinstance(raw, Mapping):
+        parsed = raw
+    if not isinstance(parsed, Mapping):
+        return None
+    vector, _reason = _finite_feature_vector(parsed)
+    if vector is None:
+        return None
+    ae = _score_autoencoder(vector, repo_root)
+    return _finite_number(ae.get("ae_loss"))
+
+
+def _guide_per_match_metrics(
+    matched: Sequence[Mapping[str, Any]],
+    repo_root: Path,
+) -> dict[str, Any]:
+    matched_sbytes = [value for value in (_row_sbytes(row) for row in matched) if value is not None]
+    guide_zscore = _max_sbytes_zscore(matched_sbytes)
+    matched_rf = [
+        value
+        for value in (_finite_number(row.get("rf_attack_probability")) for row in matched)
+        if value is not None
+    ]
+    max_rf = round(max(matched_rf), 4) if matched_rf else None
+    matched_ae = [
+        value for value in (_row_ae_loss(row, repo_root) for row in matched) if value is not None
+    ]
+    max_ae = round(max(matched_ae), 6) if matched_ae else None
+    if not matched:
+        label = "0 matched"
+    elif max_rf is not None and max_ae is not None:
+        ae_text = f"{max_ae:.6f}" if 0 < max_ae < 0.01 else f"{max_ae:.4f}"
+        label = f"Max RF {max_rf * 100:.1f}% · Max AE MSE {ae_text}"
+    elif max_rf is not None:
+        label = f"Max RF {max_rf * 100:.1f}%"
+    elif max_ae is not None:
+        label = f"Max AE MSE {max_ae:.6f}"
+    else:
+        label = f"{len(matched)} matched"
+    return {
+        "max_sbytes_zscore": guide_zscore,
+        "max_rf_probability": max_rf,
+        "max_ae_mse": max_ae,
+        "guide_metric_label": label,
+    }
+
+
 def _published_hunting_guide(
     spec: Mapping[str, str],
     *,
@@ -11988,6 +12042,9 @@ def _published_hunting_guide(
     total: int,
     zscore: float,
     prevalence: int,
+    max_rf_probability: float | None = None,
+    max_ae_mse: float | None = None,
+    guide_metric_label: str = "0 matched",
 ) -> dict[str, Any]:
     found = len(flow_ids)
     technique = spec["mitre_technique"]
@@ -12004,7 +12061,11 @@ def _published_hunting_guide(
         "badges": list(_HUNT_RULE_BADGES),
         "hypothesis": _HUNT_HYPOTHESES.get(technique, ""),
         "max_sbytes_zscore": zscore,
+        "max_rf_probability": max_rf_probability,
+        "max_ae_mse": max_ae_mse,
+        "guide_metric_label": guide_metric_label,
         "prevalence_hosts": prevalence,
+        "deployment_mode": "REVIEW_ONLY_HUMAN_APPROVAL_REQUIRED",
     }
 
 
@@ -12014,18 +12075,21 @@ def list_recommended_hunting_guides(
     """Read-only hunting guides with live queue hit counts."""
     rows = _hunt_queue_rows(Path(db_path))
     total = len(rows)
-    sbytes = [value for value in (_row_sbytes(row) for row in rows) if value is not None]
-    zscore = _max_sbytes_zscore(sbytes)
+    repo_root = _console_repo_root()
     guides: list[dict[str, Any]] = []
     for spec in _HUNTING_GUIDE_CATALOG:
         matched = [row for row in rows if _flow_matches_hunting_guide(row, spec["mitre_technique"])]
+        metrics = _guide_per_match_metrics(matched, repo_root)
         guides.append(
             _published_hunting_guide(
                 spec,
                 flow_ids=[int(row["flow_id"]) for row in matched],
                 total=total,
-                zscore=zscore,
+                zscore=float(metrics["max_sbytes_zscore"]),
                 prevalence=_prevalence_hosts(matched),
+                max_rf_probability=metrics["max_rf_probability"],
+                max_ae_mse=metrics["max_ae_mse"],
+                guide_metric_label=str(metrics["guide_metric_label"]),
             )
         )
     selected_id = str(guide_id or "").strip()
@@ -12037,6 +12101,7 @@ def list_recommended_hunting_guides(
                 "evidence_state": "unavailable",
                 "reason": "guide_not_found",
                 "guides": [],
+                "deployment_mode": "REVIEW_ONLY_HUMAN_APPROVAL_REQUIRED",
                 "production_fusion_enabled": False,
                 "http_status": 404,
             }
@@ -12067,6 +12132,7 @@ def list_recommended_hunting_guides(
             "evidence_state": "verified",
             "guides": [chosen],
             "hunt_ai_summary": summary,
+            "deployment_mode": "REVIEW_ONLY_HUMAN_APPROVAL_REQUIRED",
             "production_fusion_enabled": False,
             "http_status": 200,
         }
@@ -12074,7 +12140,213 @@ def list_recommended_hunting_guides(
         "schema_version": "recommended_hunting_guides_v1",
         "evidence_state": "verified",
         "guides": guides,
+        "deployment_mode": "REVIEW_ONLY_HUMAN_APPROVAL_REQUIRED",
         "production_fusion_enabled": False,
+        "http_status": 200,
+    }
+
+
+_RETROHUNT_COLUMNS: tuple[str, ...] = (
+    "flow_id",
+    "observed_at_utc",
+    "decision",
+    "rf_attack_probability",
+    "case_title",
+    "source_label",
+    "service_or_port",
+    "flow_protocol",
+    "src_entity_id",
+    "dst_entity_id",
+    "features_json",
+)
+_RETROHUNT_PROTOCOLS = frozenset({"all", "", "tcp", "udp", "icmp"})
+
+
+def _retrohunt_error(
+    reason: str,
+    *,
+    proto_filter: str = "all",
+    dst_port: int | None = None,
+    ip_needle: str = "",
+    min_rf_prob: float | None = None,
+) -> dict[str, Any]:
+    return {
+        "schema_version": "live_retrohunt_v1",
+        "mode": "READ_ONLY_SQLITE_RETROHUNT",
+        "deployment_mode": "REVIEW_ONLY_HUMAN_APPROVAL_REQUIRED",
+        "evidence_state": "unavailable",
+        "reason": reason,
+        "error": reason,
+        "production_fusion_enabled": False,
+        "filters": {
+            "protocol": proto_filter or "all",
+            "dst_port": dst_port,
+            "ip": ip_needle,
+            "min_rf_prob": min_rf_prob if min_rf_prob is not None else 0.0,
+        },
+        "total_flows_scanned": 0,
+        "bridge_flow_count": 0,
+        "matched_count": 0,
+        "intel_sources": {
+            "suricata_bridge_flows": 0,
+            "stored_live_flows": 0,
+            "chromadb_doc_count": len(CANONICAL_MITRE_AND_PLAYBOOK_CORPUS),
+            "misp_privacy_guard": "RFC1918_HTTP_422_ACTIVE",
+        },
+        "flows": [],
+        "http_status": 400,
+    }
+
+
+def query_live_retrohunt(
+    db_path: Path,
+    *,
+    protocol: str = "all",
+    dst_port: int | None = None,
+    ip_query: str = "",
+    min_rf_prob: float | None = None,
+    limit: int = 100,
+) -> dict[str, Any]:
+    """Execute a strictly read-only SQLite retrohunt across stored live_flows."""
+    proto_filter = str(protocol or "all").strip().lower()
+    ip_needle = str(ip_query or "").strip().lower()[:64]
+    if proto_filter not in _RETROHUNT_PROTOCOLS:
+        return _retrohunt_error(
+            "invalid_protocol_filter",
+            proto_filter=proto_filter,
+            dst_port=(
+                dst_port if isinstance(dst_port, int) and not isinstance(dst_port, bool) else None
+            ),
+            ip_needle=ip_needle,
+            min_rf_prob=None,
+        )
+    if dst_port is not None and (
+        isinstance(dst_port, bool)
+        or not isinstance(dst_port, int)
+        or dst_port < 1
+        or dst_port > 65535
+    ):
+        return _retrohunt_error(
+            "invalid_dst_port",
+            proto_filter=proto_filter,
+            dst_port=None,
+            ip_needle=ip_needle,
+            min_rf_prob=None,
+        )
+    parsed_min_rf: float | None = None
+    if min_rf_prob is not None:
+        parsed_min_rf = _finite_number(min_rf_prob)
+        if parsed_min_rf is None or parsed_min_rf < 0.0 or parsed_min_rf > 1.0:
+            return _retrohunt_error(
+                "invalid_min_rf_prob",
+                proto_filter=proto_filter,
+                dst_port=dst_port,
+                ip_needle=ip_needle,
+                min_rf_prob=None,
+            )
+    capped_limit = max(1, min(int(limit) if not isinstance(limit, bool) else 100, 200))
+
+    path = Path(db_path)
+    rows: list[dict[str, Any]] = []
+    if path.is_file():
+        try:
+            conn = _connect_readonly(path)
+        except (sqlite3.Error, OSError):
+            conn = None
+        if conn is not None:
+            try:
+                select_list = _live_flow_select_sql(conn, _RETROHUNT_COLUMNS)
+                if select_list:
+                    rows = [
+                        dict(row)
+                        for row in conn.execute(
+                            f"SELECT {select_list} FROM live_flows ORDER BY flow_id DESC LIMIT 2000"
+                        ).fetchall()
+                    ]
+            except sqlite3.Error:
+                rows = []
+            finally:
+                conn.close()
+
+    total_flows_scanned = len(rows)
+    bridge_flow_count = sum(
+        1 for row in rows if str(row.get("source_label") or "") == SENSOR_BRIDGE_SOURCE
+    )
+    matched_all: list[dict[str, Any]] = []
+    for row in rows:
+        row_proto = str(row.get("flow_protocol") or "").strip().lower()
+        if proto_filter not in {"", "all"} and row_proto != proto_filter:
+            continue
+        raw_port = row.get("service_or_port")
+        try:
+            row_port = int(float(raw_port)) if raw_port not in (None, "") else 0
+        except (TypeError, ValueError):
+            row_port = 0
+        if dst_port is not None and row_port != dst_port:
+            continue
+        src_ip = str(row.get("src_entity_id") or "").strip()
+        dst_ip = str(row.get("dst_entity_id") or "").strip()
+        if ip_needle and ip_needle not in src_ip.lower() and ip_needle not in dst_ip.lower():
+            continue
+        rf_prob = _finite_number(row.get("rf_attack_probability"))
+        if parsed_min_rf is not None and parsed_min_rf > 0.0:
+            if rf_prob is None or rf_prob < parsed_min_rf:
+                continue
+        matched_all.append(
+            {
+                "row": row,
+                "src_ip": src_ip,
+                "dst_ip": dst_ip,
+                "dst_port": row_port,
+                "proto": row_proto or "flow",
+                "rf_prob": rf_prob,
+            }
+        )
+
+    repo_root = _console_repo_root()
+    serialized_flows: list[dict[str, Any]] = []
+    for item in matched_all[:capped_limit]:
+        row = item["row"]
+        ae_loss = _row_ae_loss(row, repo_root)
+        serialized_flows.append(
+            {
+                "flow_id": int(row["flow_id"]),
+                "observed_at_utc": str(row.get("observed_at_utc") or ""),
+                "src_ip": item["src_ip"],
+                "dst_ip": item["dst_ip"],
+                "dst_port": item["dst_port"],
+                "proto": item["proto"],
+                "rf_attack_probability": item["rf_prob"],
+                "ae_loss": ae_loss,
+                "decision": str(row.get("decision") or "withheld"),
+                "source_label": str(row.get("source_label") or "live_flow"),
+                "case_title": str(row.get("case_title") or ""),
+                "technique_id": _attack_technique_id(row) or "",
+            }
+        )
+
+    return {
+        "schema_version": "live_retrohunt_v1",
+        "mode": "READ_ONLY_SQLITE_RETROHUNT",
+        "deployment_mode": "REVIEW_ONLY_HUMAN_APPROVAL_REQUIRED",
+        "evidence_state": "verified" if total_flows_scanned > 0 else "unavailable",
+        "production_fusion_enabled": False,
+        "filters": {
+            "protocol": proto_filter or "all",
+            "dst_port": dst_port,
+            "ip": ip_needle,
+            "min_rf_prob": parsed_min_rf if parsed_min_rf is not None else 0.0,
+        },
+        "total_flows_scanned": total_flows_scanned,
+        "bridge_flow_count": bridge_flow_count,
+        "matched_count": len(matched_all),
+        "intel_sources": {
+            "suricata_bridge_flows": bridge_flow_count,
+            "stored_live_flows": total_flows_scanned,
+            "chromadb_doc_count": len(CANONICAL_MITRE_AND_PLAYBOOK_CORPUS),
+            "misp_privacy_guard": "RFC1918_HTTP_422_ACTIVE",
+        },
+        "flows": serialized_flows,
         "http_status": 200,
     }
 
@@ -12228,6 +12500,28 @@ def read_advisory_trace(db_path: Path, flow_id: int) -> dict[str, Any]:
     return payload
 
 
+def _hunter_flow_record(scored_row: Mapping[str, Any], flow_number: int) -> dict[str, Any]:
+    technique = _attack_technique_id(scored_row) or ""
+    return {
+        "flow_id": flow_number,
+        "proto": scored_row.get("flow_protocol") or "tcp",
+        "flow_protocol": scored_row.get("flow_protocol") or "tcp",
+        "src_ip": scored_row.get("src_entity_id") or "",
+        "src_entity_id": scored_row.get("src_entity_id") or "",
+        "dst_ip": scored_row.get("dst_entity_id") or "",
+        "dst_entity_id": scored_row.get("dst_entity_id") or "",
+        "dst_port": scored_row.get("service_or_port") or 0,
+        "service_or_port": scored_row.get("service_or_port") or 0,
+        "technique_id": technique,
+        "vector": scored_row.get("case_title") or technique,
+        "vector_id": technique,
+        "simhash_signature": scored_row.get("simhash_signature") or "",
+        "rf_attack_probability": scored_row.get("rf_attack_probability"),
+        "ae_loss": scored_row.get("ae_loss"),
+        "dnn_attack_probability": scored_row.get("dnn_attack_probability"),
+    }
+
+
 def draft_live_hunter_rule(
     db_path: Path,
     *,
@@ -12248,25 +12542,12 @@ def draft_live_hunter_rule(
         rows = _flow_rows(db_path, limit=1, flow_id=number)
         if rows:
             scored_row = rows[0]
-            technique = _attack_technique_id(scored_row) or ""
-            flow_record = {
-                "flow_id": number,
-                "proto": scored_row.get("flow_protocol") or "tcp",
-                "flow_protocol": scored_row.get("flow_protocol") or "tcp",
-                "src_ip": scored_row.get("src_entity_id") or "",
-                "src_entity_id": scored_row.get("src_entity_id") or "",
-                "dst_ip": scored_row.get("dst_entity_id") or "",
-                "dst_entity_id": scored_row.get("dst_entity_id") or "",
-                "dst_port": scored_row.get("service_or_port") or 0,
-                "service_or_port": scored_row.get("service_or_port") or 0,
-                "technique_id": technique,
-                "vector": scored_row.get("case_title") or technique,
-                "vector_id": technique,
-                "simhash_signature": scored_row.get("simhash_signature") or "",
-                "rf_attack_probability": scored_row.get("rf_attack_probability"),
-                "ae_loss": scored_row.get("ae_loss"),
-                "dnn_attack_probability": scored_row.get("dnn_attack_probability"),
-            }
+            flow_record = _hunter_flow_record(scored_row, number)
+    if guide is not None and scored_row is not None:
+        if not _flow_matches_hunting_guide(scored_row, guide["mitre_technique"]):
+            scored_row = None
+            flow_record = {}
+            number = None
     requested_technique = str(technique_id or "").strip().upper()
     if not re.fullmatch(r"(?:T\d{4}(?:\.\d{3})?|INV-\d+)", requested_technique):
         requested_technique = ""

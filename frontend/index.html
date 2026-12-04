@@ -674,6 +674,21 @@
           <button id="btnN8nDryRun" type="button">Dry-Run Simulation (Non-Destructive · TF-009 Open)</button>
           <button id="btnInspectN8nSchema" type="button">Official n8n v1.x Workflow Schema</button>
         </div>
+        <section class="card three-am-decision-bar" id="threeAmDecisionBar" aria-label="3-A.M. Decision and Response Bar" style="background: #111827;">
+          <div class="three-am-summary">
+            <span class="badge badge-neutral" id="graphDecisionFlowId">No stored flow selected</span>
+            <span class="badge badge-rf-confidence" id="graphDecisionRf" data-evidence-state="unavailable">Frozen RF: waiting</span>
+            <span class="badge badge-secondary-anomaly" id="graphDecisionAeDriver" data-evidence-state="unavailable">Top AE Driver: waiting</span>
+            <span class="badge" id="graphDecisionMitre" data-evidence-state="unavailable">MITRE/CVE: waiting</span>
+          </div>
+          <div class="three-am-actions" data-action-group="response">
+            <button class="btn btn-approve" id="btnGraphApprovePlaybook" type="button" disabled>1. Approve Playbook</button>
+            <button class="btn" id="btnGraphDispatchN8n" type="button" disabled>2. Dispatch n8n</button>
+            <button class="btn" id="btnGraphIsolateAttacker" type="button" disabled>3. Isolate Attacker</button>
+            <button class="btn" id="btnGraphRollback" type="button" disabled>4. Rollback</button>
+          </div>
+          <div id="graphDecisionStatus" class="graph-decision-status" role="status" aria-live="polite" data-evidence-state="unavailable">Containment stays unauthorized until an analyst approves a stored playbook.</div>
+        </section>
         <svg id="entityTopologyGraph" viewBox="0 0 980 150" role="img" aria-label="Attack topology for the selected stored incident"></svg>
         <div class="graph-layout">
           <aside class="kpi-rail" aria-label="Graph KPI rail">
@@ -689,31 +704,31 @@
           <div class="graph-board" id="actionGraphBoard">
             <div class="graph-col">
               <h3>Alert</h3>
-              <button class="graph-node" type="button" data-graph-node="ingest" data-node-tone="purple"><span class="node-badge node-badge-purple">IN</span><span class="node-copy">Ingested Flow</span></button>
+              <button class="graph-node" type="button" data-graph-node="ingest" data-node-tone="purple" data-evidence-state="pending"><span class="node-badge node-badge-purple">IN</span><span class="node-copy">Ingested Flow</span><span class="node-state-badge"><span class="status-dot status-pending"></span><span class="node-state-text">Pending</span></span></button>
             </div>
             <div class="graph-col">
               <h3>Understand &amp; Strategize</h3>
-              <button class="graph-node" type="button" data-graph-node="schema" data-node-tone="cyan"><span class="node-badge node-badge-cyan">14</span><span class="node-copy">14-Feature Schema Gate</span></button>
-              <button class="graph-node is-selected" type="button" data-graph-node="forest" data-node-tone="emerald"><span class="node-badge node-badge-emerald">RF</span><span class="node-copy">Frozen RF bd2853a6</span></button>
-              <button class="graph-node" type="button" data-graph-node="ae" data-node-tone="amber"><span class="node-badge node-badge-amber">AE</span><span class="node-copy">v2 Autoencoder Ranker c8675d13</span></button>
+              <button class="graph-node" type="button" data-graph-node="schema" data-node-tone="cyan" data-evidence-state="pending"><span class="node-badge node-badge-cyan">14</span><span class="node-copy">14-Feature Schema Gate</span><span class="node-state-badge"><span class="status-dot status-pending"></span><span class="node-state-text">Pending</span></span></button>
+              <button class="graph-node is-selected" type="button" data-graph-node="forest" data-node-tone="emerald" data-evidence-state="pending"><span class="node-badge node-badge-emerald">RF</span><span class="node-copy">Frozen RF bd2853a6</span><span class="node-state-badge"><span class="status-dot status-pending"></span><span class="node-state-text">Pending</span></span></button>
+              <button class="graph-node" type="button" data-graph-node="ae" data-node-tone="amber" data-evidence-state="pending"><span class="node-badge node-badge-amber">AE</span><span class="node-copy">v2 Autoencoder Ranker c8675d13</span><span class="node-state-badge"><span class="status-dot status-pending"></span><span class="node-state-text">Pending</span></span></button>
             </div>
             <div class="graph-col">
               <h3>Collect Evidence</h3>
-              <button class="graph-node" type="button" data-graph-node="eve" data-node-tone="cyan"><span class="node-badge node-badge-cyan">EVE</span><span class="node-copy">Suricata EVE-JSON Telemetry</span></button>
-              <button class="graph-node" type="button" data-graph-node="stitch" data-node-tone="emerald"><span class="node-badge node-badge-emerald">ST</span><span class="node-copy">30s/600s Campaign Stitcher</span></button>
-              <button class="graph-node" type="button" data-graph-node="misp" data-node-tone="purple"><span class="node-badge node-badge-purple">MISP</span><span class="node-copy">MISP RFC1918 Privacy Guard</span></button>
-              <button class="graph-node" type="button" data-graph-node="chroma" data-node-tone="amber"><span class="node-badge node-badge-amber">RAG</span><span class="node-copy">ChromaDB 18-Doc MITRE &amp; CVE Store</span></button>
+              <button class="graph-node" type="button" data-graph-node="eve" data-node-tone="cyan" data-evidence-state="pending"><span class="node-badge node-badge-cyan">EVE</span><span class="node-copy">Suricata EVE-JSON Telemetry</span><span class="node-state-badge"><span class="status-dot status-pending"></span><span class="node-state-text">Pending</span></span></button>
+              <button class="graph-node" type="button" data-graph-node="stitch" data-node-tone="emerald" data-evidence-state="pending"><span class="node-badge node-badge-emerald">ST</span><span class="node-copy">30s/600s Campaign Stitcher</span><span class="node-state-badge"><span class="status-dot status-pending"></span><span class="node-state-text">Pending</span></span></button>
+              <button class="graph-node" type="button" data-graph-node="misp" data-node-tone="purple" data-evidence-state="pending"><span class="node-badge node-badge-purple">MISP</span><span class="node-copy">MISP RFC1918 Privacy Guard</span><span class="node-state-badge"><span class="status-dot status-pending"></span><span class="node-state-text">Pending</span></span></button>
+              <button class="graph-node" type="button" data-graph-node="chroma" data-node-tone="amber" data-evidence-state="pending"><span class="node-badge node-badge-amber">RAG</span><span class="node-copy">ChromaDB 18-Doc MITRE &amp; CVE Store</span><span class="node-state-badge"><span class="status-dot status-pending"></span><span class="node-state-text">Pending</span></span></button>
             </div>
             <div class="graph-col">
               <h3>Analyze</h3>
-              <button class="graph-node" type="button" data-graph-node="ground" data-node-tone="cyan"><span class="node-badge node-badge-cyan">GND</span><span class="node-copy">verify_explanation_groundedness()</span></button>
-              <button class="graph-node" type="button" data-graph-node="gemini" data-node-tone="purple"><span class="node-badge node-badge-purple">AI</span><span class="node-copy" id="graphCopilotNodeLabel">Grounded AI Advisory Copilot</span></button>
+              <button class="graph-node" type="button" data-graph-node="ground" data-node-tone="cyan" data-evidence-state="pending"><span class="node-badge node-badge-cyan">GND</span><span class="node-copy">verify_explanation_groundedness()</span><span class="node-state-badge"><span class="status-dot status-pending"></span><span class="node-state-text">Pending</span></span></button>
+              <button class="graph-node" type="button" data-graph-node="gemini" data-node-tone="purple" data-evidence-state="pending"><span class="node-badge node-badge-purple">AI</span><span class="node-copy" id="graphCopilotNodeLabel">Grounded AI Advisory Copilot</span><span class="node-state-badge"><span class="status-dot status-pending"></span><span class="node-state-text">Pending</span></span></button>
             </div>
             <div class="graph-col">
               <h3>Report &amp; Respond</h3>
-              <button class="graph-node" type="button" data-graph-node="verdict" data-node-tone="emerald"><span class="node-badge node-badge-emerald">V</span><span class="node-copy">Analyst Verdict</span></button>
-              <button class="graph-node" type="button" data-graph-node="chain" data-node-tone="amber"><span class="node-badge node-badge-amber">SHA</span><span class="node-copy">threatfusion-live-soar.sqlite3 Hash Chain</span></button>
-              <button class="graph-node" type="button" data-graph-node="respond" data-node-tone="cyan"><span class="node-badge node-badge-cyan">n8n</span><span class="node-copy">Live n8n Callback &amp; Victim Firewall</span></button>
+              <button class="graph-node" type="button" data-graph-node="verdict" data-node-tone="emerald" data-evidence-state="pending"><span class="node-badge node-badge-emerald">V</span><span class="node-copy">Analyst Verdict</span><span class="node-state-badge"><span class="status-dot status-pending"></span><span class="node-state-text">Pending</span></span></button>
+              <button class="graph-node" type="button" data-graph-node="chain" data-node-tone="amber" data-evidence-state="pending"><span class="node-badge node-badge-amber">SHA</span><span class="node-copy">threatfusion-live-soar.sqlite3 Hash Chain</span><span class="node-state-badge"><span class="status-dot status-pending"></span><span class="node-state-text">Pending</span></span></button>
+              <button class="graph-node" type="button" data-graph-node="respond" data-node-tone="cyan" data-evidence-state="pending"><span class="node-badge node-badge-cyan">n8n</span><span class="node-copy">Live n8n Callback &amp; Victim Firewall</span><span class="node-state-badge"><span class="status-dot status-pending"></span><span class="node-state-text">Pending</span></span></button>
             </div>
           </div>
           <aside id="graphNodePopover" class="graph-popover is-open" role="dialog" aria-label="Selected Node Inspector">
@@ -741,6 +756,12 @@
       </section>
 
       <section class="soc-view" id="socViewHunter" data-soc-view="hunter" role="tabpanel" aria-labelledby="navTabHunter" aria-label="AI Threat Hunter">
+        <section class="card hunter-intel-sources-bar" id="hunterIntelSourcesBar" aria-label="Active Threat Feeds and Intel Sources" style="background: #111827;">
+          <span class="intel-bar-label">Active Threat Feeds &amp; Intel Sources (Local Read-Only)</span>
+          <span class="badge" id="hunterFeedSuricata" data-evidence-state="unavailable">Suricata Live EVE Bridge · 0 stored flows (0 bridge)</span>
+          <span class="badge" id="hunterFeedChroma" data-evidence-state="verified">ChromaDB MITRE &amp; CVE Store · 18 docs</span>
+          <span class="badge" id="hunterFeedMisp" data-evidence-state="verified">MISP Privacy Guard · RFC1918 HTTP 422 active</span>
+        </section>
         <article class="card" id="recommendedHuntingGuides" style="background: #111827;" aria-label="Recommended Hunting Guides">
           <h3>Recommended Hunting Guides (Continuous Background Hunt)</h3>
           <div class="inv-table-wrap inv-table-scroll" role="region" tabindex="0" aria-label="Recommended hunting guides table">
@@ -757,6 +778,48 @@
               </thead>
               <tbody id="huntingGuidesBody">
                 <tr><td colspan="6">Hunting guides have not been loaded.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </article>
+        <article class="card" id="liveRetrohuntCard" style="background: #111827;" aria-label="Interactive Live Retrohunt">
+          <div class="retrohunt-head">
+            <h3>Interactive Live Retrohunt (Read-Only SQLite Query)</h3>
+            <span class="badge" id="retrohuntStatusBadge" data-evidence-state="unavailable">0 / 0 live flows matched</span>
+          </div>
+          <div class="retrohunt-filter-bar">
+            <label for="retrohuntProtocol">Protocol</label>
+            <select id="retrohuntProtocol">
+              <option value="all">all</option>
+              <option value="tcp">tcp</option>
+              <option value="udp">udp</option>
+              <option value="icmp">icmp</option>
+            </select>
+            <label for="retrohuntDstPort">Destination Port</label>
+            <input id="retrohuntDstPort" type="number" min="1" max="65535" placeholder="Any port">
+            <label for="retrohuntIpQuery">IP Substring</label>
+            <input id="retrohuntIpQuery" type="search" maxlength="64" placeholder="e.g. 172.29.0.10">
+            <label for="retrohuntMinRf">Min RF Prob (0-1)</label>
+            <input id="retrohuntMinRf" type="number" min="0" max="1" step="0.05" value="0">
+            <button id="btnRunRetrohunt" class="btn" type="button">Run Retrohunt</button>
+            <button id="btnResetRetrohunt" class="btn" type="button">Reset</button>
+          </div>
+          <div class="inv-table-wrap inv-table-scroll" role="region" tabindex="0" aria-label="Matched live flows evidence table">
+            <table class="inv-table" id="retrohuntResultsTable">
+              <thead>
+                <tr>
+                  <th>Flow ID</th>
+                  <th>Timestamp</th>
+                  <th>src_ip -&gt; dst_ip:port</th>
+                  <th>Proto</th>
+                  <th>RF %</th>
+                  <th>AE MSE</th>
+                  <th>Decision</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody id="retrohuntResultsBody">
+                <tr><td colspan="8">Run a retrohunt query to inspect stored live_flows.</td></tr>
               </tbody>
             </table>
           </div>
@@ -778,7 +841,10 @@
             <button id="btnVerifyHunterRule" type="button">VERIFY RULE</button>
             <button id="btnCopyHunterRule" type="button">Copy Draft</button>
           </div>
-          <p id="hunterVerifyBadge" class="badge" data-evidence-state="unavailable">VERIFY RULE · 0/0 Live Flows Matched</p>
+          <div class="hunter-verify-row">
+            <p id="hunterVerifyBadge" class="badge" data-evidence-state="unavailable">VERIFY RULE · 0/0 Live Flows Matched</p>
+            <span class="badge" id="hunterActiveGuideBadge" data-evidence-state="unavailable">Active Guide: Active Queue Flow</span>
+          </div>
           <div class="rule-tab-bar" role="tablist" aria-label="Detection rule formats">
             <button type="button" class="rule-tab-btn is-active" id="ruleTabSuricata" data-rule-tab="suricata" role="tab" aria-selected="true" aria-controls="rulePaneSuricata">Suricata</button>
             <button type="button" class="rule-tab-btn" id="ruleTabSigma" data-rule-tab="sigma" role="tab" aria-selected="false" aria-controls="rulePaneSigma">Sigma YAML</button>
@@ -992,7 +1058,7 @@
           <summary>Policy &amp; Adversarial Boundary Verification</summary>
           <p>RFC1918 private addresses return HTTP 422 before any external lookup. Gate G9 keeps advisory imports out of Stages 1-4.</p>
           <div class="shield-pills">
-            <span class="shield-pill">Lab HTTP console</span>
+            <span class="shield-pill" id="policyTransportPill" data-evidence-state="unavailable">Lab HTTP console</span>
             <span class="shield-pill" data-copy-hash="bd2853a6f9d7f65038cc8bd2da282a2221cb73bda1f1e4c1c714098e8bfcffa9" title="Click to copy SHA-256 digest">Model Weights Frozen &amp; Verified</span>
             <span class="shield-pill">SOAR ledger: checked per flow</span>
           </div>

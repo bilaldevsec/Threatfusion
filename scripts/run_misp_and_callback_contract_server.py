@@ -979,6 +979,59 @@ class MispAndCallbackContractHandler(BaseHTTPRequestHandler):
             )
             self._send_json(int(result.get("http_status") or 200), result)
             return
+        if path == "/api/v1/live/hunter/retrohunt":
+            from threatfusion.api.live_soc_console import query_live_retrohunt
+
+            query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            protocol = (query.get("protocol") or ["all"])[0]
+            raw_port = str((query.get("dst_port") or [""])[0]).strip()
+            raw_ip = str((query.get("ip") or [""])[0]).strip()
+            raw_min_rf = str((query.get("min_rf_prob") or [""])[0]).strip()
+            raw_limit = str((query.get("limit") or ["100"])[0]).strip()
+            dst_port_val: int | None = None
+            if raw_port:
+                try:
+                    dst_port_val = int(raw_port)
+                except ValueError:
+                    self._send_json(
+                        400,
+                        {
+                            "error": "invalid_dst_port",
+                            "reason": "invalid_dst_port",
+                            "evidence_state": "unavailable",
+                            "production_fusion_enabled": False,
+                        },
+                    )
+                    return
+            min_rf_val: float | None = None
+            if raw_min_rf:
+                try:
+                    min_rf_val = float(raw_min_rf)
+                except ValueError:
+                    self._send_json(
+                        400,
+                        {
+                            "error": "invalid_min_rf_prob",
+                            "reason": "invalid_min_rf_prob",
+                            "evidence_state": "unavailable",
+                            "production_fusion_enabled": False,
+                        },
+                    )
+                    return
+            try:
+                limit_val = int(raw_limit) if raw_limit else 100
+            except ValueError:
+                limit_val = 100
+            result = query_live_retrohunt(
+                self._live_db_path(),
+                protocol=protocol,
+                dst_port=dst_port_val,
+                ip_query=raw_ip,
+                min_rf_prob=min_rf_val,
+                limit=limit_val,
+            )
+            self._send_json(int(result.get("http_status") or 200), result)
+            return
         if path == "/api/v1/live/advisory-trace":
             from threatfusion.api.live_soc_console import read_advisory_trace
 

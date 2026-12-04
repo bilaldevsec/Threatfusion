@@ -3181,3 +3181,168 @@ html, body {
   max-width: 100%;
   overflow-x: auto;
 }
+
+/* v1.1.1 True 3-A.M. Action Graph, Retrohunt Studio, and Immediate HTTP 409 Error States */
+.graph-node {
+  flex-direction: row;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.graph-node .node-copy {
+  flex: 1 1 120px;
+}
+
+.node-state-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  font-size: 0.68rem;
+  font-weight: 600;
+  padding: 0.1rem 0.42rem;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.85);
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  color: #e2e8f0;
+  white-space: nowrap;
+}
+
+.graph-node[data-evidence-state="verified"] {
+  border-color: rgba(16, 185, 129, 0.72) !important;
+  background: rgba(16, 185, 129, 0.08) !important;
+}
+
+.graph-node[data-evidence-state="verified"] .node-state-badge {
+  border-color: rgba(16, 185, 129, 0.65);
+  color: #bbf7d0;
+}
+
+.graph-node[data-evidence-state="pending"],
+.graph-node[data-evidence-state="unavailable"] {
+  border-color: rgba(245, 158, 11, 0.55) !important;
+}
+
+.graph-node[data-evidence-state="pending"] .node-state-badge,
+.graph-node[data-evidence-state="unavailable"] .node-state-badge {
+  border-color: rgba(245, 158, 11, 0.5);
+  color: #fde68a;
+}
+
+.graph-node[data-evidence-state="refused"] {
+  border-color: rgba(239, 68, 68, 0.75) !important;
+  background: rgba(127, 29, 29, 0.25) !important;
+}
+
+.graph-node[data-evidence-state="refused"] .node-state-badge {
+  border-color: rgba(239, 68, 68, 0.75);
+  color: #fecaca;
+}
+
+.topology-node[data-evidence-state="verified"] rect {
+  stroke: #10B981;
+}
+
+.topology-node[data-evidence-state="pending"] rect,
+.topology-node[data-evidence-state="unavailable"] rect {
+  stroke: #F59E0B;
+}
+
+.three-am-decision-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  padding: 0.85rem 1rem;
+  margin-bottom: 0.75rem;
+  border: 1px solid rgba(56, 189, 248, 0.25);
+  border-radius: 10px;
+}
+
+.three-am-summary,
+.three-am-actions,
+.hunter-intel-sources-bar,
+.retrohunt-head,
+.retrohunt-filter-bar,
+.hunter-verify-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.55rem;
+}
+
+.retrohunt-head {
+  justify-content: space-between;
+  margin-bottom: 0.5rem;
+}
+
+.retrohunt-head h3 {
+  margin: 0;
+}
+
+.hunter-intel-sources-bar {
+  padding: 0.75rem 1rem;
+  margin-bottom: 0.75rem;
+  border: 1px solid rgba(148, 163, 184, 0.2);
+  border-radius: 10px;
+}
+
+.intel-bar-label {
+  font-size: 0.82rem;
+  font-weight: 650;
+  color: #cbd5e1;
+  margin-right: 0.25rem;
+}
+
+.retrohunt-filter-bar {
+  margin-bottom: 0.65rem;
+}
+
+.retrohunt-filter-bar label {
+  font-size: 0.78rem;
+  color: #94a3b8;
+}
+
+.retrohunt-filter-bar input,
+.retrohunt-filter-bar select {
+  padding: 0.25rem 0.5rem;
+  font-size: 0.82rem;
+}
+
+.graph-decision-status {
+  display: block;
+  background: #0f172a;
+  color: #f8fafc;
+  border: 1px solid rgba(248, 250, 252, 0.14);
+  border-radius: 8px;
+  padding: 0.5rem 0.75rem;
+  font-size: 0.85rem;
+}
+
+.graph-decision-status[data-evidence-state="verified"] {
+  border-color: #3DDC97;
+  color: #bbf7d0;
+}
+
+.graph-decision-status[data-evidence-state="simulated"] {
+  border-color: #f59e0b;
+  color: #fde68a;
+}
+
+.badge-guide-metric {
+  background: rgba(56, 189, 248, 0.12);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  color: #bae6fd;
+}
+
+#actionStatusBanner[data-evidence-state="error"],
+#actionStatusBanner.is-error,
+#containmentLiveStatus[data-evidence-state="error"],
+#conclusionSoarStatus[data-evidence-state="error"],
+#inspectorPlaybookNote[data-evidence-state="error"],
+#graphDecisionStatus[data-evidence-state="error"],
+#graphDecisionStatus.is-error,
+.soc-toast[data-evidence-state="error"] {
+  background: rgba(127, 29, 29, 0.92) !important;
+  border-color: #EF4444 !important;
+  color: #FEE2E2 !important;
+}

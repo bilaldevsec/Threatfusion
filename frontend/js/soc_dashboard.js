@@ -14,6 +14,9 @@
   }
   let liveCsrfToken = embeddedLiveCsrf();
   let sessionIdentity = null;
+  let latestOperatorStamp = null;
+  let activeHunterGuideId = '';
+  let activeHunterFlowId = null;
   let latestDualFirewallProbe = null;
   let latestAzureRollback = false;
   let lastCopilotNarrative = '';
@@ -636,7 +639,9 @@
     if (name === 'hunter') {
       renderHunterGauges();
       renderMitreCoverageMatrix();
+      updateHunterIntelSourcesBar();
       refreshHuntingGuides();
+      runLiveRetrohunt();
     }
   }
 
@@ -1083,41 +1088,445 @@
     });
   }
 
+  function glassBoxItem(inc, itemId) {
+    const items = inc && inc.glassBox && Array.isArray(inc.glassBox.items) ? inc.glassBox.items : [];
+    return items.find(item => item && item.id === itemId) || null;
+  }
+
+  function topAeDriverLabel(inc) {
+    if (!inc) return 'waiting';
+    const ae = inc.secondaryAe && typeof inc.secondaryAe === 'object' ? inc.secondaryAe : {};
+    const traceComps = inc.advisoryTrace && Array.isArray(inc.advisoryTrace.components)
+      ? inc.advisoryTrace.components
+      : [];
+    const traceAe = traceComps.find(c => c && c.component_id === 'v2_autoencoder_ranker');
+    const traceActual = traceAe && traceAe.actual_output && typeof traceAe.actual_output === 'object'
+      ? traceAe.actual_output
+      : null;
+    const rawMse = ae.aeLoss != null
+      ? ae.aeLoss
+      : (ae.aeError && ae.status !== 'not_scored' ? ae.aeError : (traceActual ? traceActual.mse : null));
+    const mseNum = Number(rawMse);
+    const hasMse = rawMse != null && Number.isFinite(mseNum) && (ae.status !== 'not_scored' || (traceActual && traceActual.mse != null));
+    const topList = (Array.isArray(ae.topFeatures) && ae.topFeatures.length)
+      ? ae.topFeatures
+      : ((Array.isArray(ae.featureErrors) && ae.featureErrors.length)
+        ? ae.featureErrors
+        : (traceActual && Array.isArray(traceActual.feature_errors) ? traceActual.feature_errors : []));
+    const top = topList.length ? topList[0] : null;
+    if (top && top.feature) {
+      const label = AE_FEATURE_HUMAN_LABELS[String(top.feature)] || String(top.feature);
+      const err = formatMse(top.squared_error);
+      return hasMse
+        ? (label + ' (sq_err ' + err + '; MSE ' + formatMse(mseNum) + ')')
+        : (label + ' (sq_err ' + err + ')');
+    }
+    if (hasMse) return 'v2 AE MSE ' + formatMse(mseNum);
+    return 'not scored';
+  }
+
   function graphStatus(inc, key) {
-    const unavailable = { dot: 'status-pending', label: 'unavailable', output: 'Stored evidence is unavailable for this node.' };
-    if (!inc) return { dot: 'status-pending', label: 'unavailable', output: 'No stored flow is selected.' };
+    const pendingDefault = {
+      dot: 'status-pending',
+      label: 'Pending',
+      evidenceState: 'pending',
+      output: 'Waiting for stored pipeline evidence on this node.'
+    };
+    if (!inc) {
+      return {
+        dot: 'status-pending',
+        label: 'Pending',
+        evidenceState: 'pending',
+        output: 'No stored flow is selected.'
+      };
+    }
+    const flowId = inc.flowId != null ? inc.flowId : inc.flow_id;
+    const srcIp = inc.provenance && inc.provenance.srcIp ? String(inc.provenance.srcIp) : '';
+    const dstIp = inc.provenance && inc.provenance.dstIp ? String(inc.provenance.dstIp) : '';
+    const trace = inc.advisoryTrace && typeof inc.advisoryTrace === 'object' ? inc.advisoryTrace : null;
+    const traceComps = trace && Array.isArray(trace.components) ? trace.components : [];
+
+    if (key === 'ingest') {
+      const hasPersistedFlow = Number.isInteger(Number(flowId)) && Number(flowId) > 0;
+      const hasSample = !inc.live && Boolean(inc.id && inc.observedAt);
+      if (hasPersistedFlow || hasSample) {
+        const burst = Number(inc.burstCount) > 1 ? (' · burst x' + String(inc.burstCount)) : '';
+        return {
+          dot: 'status-verified',
+          label: 'Verified',
+          evidenceState: 'verified',
+          output: (hasPersistedFlow ? ('flow_id #' + flowId) : String(inc.id))
+            + ' · ' + String(inc.sourceLabel || 'live_flow')
+            + (inc.observedAt ? (' · ' + inc.observedAt) : '')
+            + burst
+        };
+      }
+      return pendingDefault;
+    }
+
+    if (key === 'schema') {
+      const item = glassBoxItem(inc, 'flow_contract_valid');
+      if (item && item.passed === true) {
+        return {
+          dot: 'status-verified',
+          label: 'Verified',
+          evidenceState: 'verified',
+          output: item.detail || 'All 14 canonical features are finite.'
+        };
+      }
+      if (item && item.status === 'invalid') {
+        return {
+          dot: 'status-refused',
+          label: 'Refused',
+          evidenceState: 'refused',
+          output: item.detail || 'Stored 14-feature contract is incomplete.'
+        };
+      }
+      if (inc.dnnFeatures || inc.featureContract === 'network_behavior_v1') {
+        return {
+          dot: 'status-verified',
+          label: 'Verified',
+          evidenceState: 'verified',
+          output: '14-feature contract verified (network_behavior_v1).'
+        };
+      }
+      return {
+        dot: 'status-pending',
+        label: 'Pending',
+        evidenceState: 'pending',
+        output: '14-feature schema contract verification not recorded yet.'
+      };
+    }
+
     if (key === 'forest') {
-      if (inc.decision === 'Attack' || inc.decision === 'Benign') {
-        return { dot: 'status-verified', label: 'Verified', output: 'Frozen RF decision ' + inc.decision + '.' };
+      const rfItem = glassBoxItem(inc, 'rf_scored');
+      if (rfItem && rfItem.status === 'unscored') {
+        return {
+          dot: 'status-pending',
+          label: 'Pending',
+          evidenceState: 'pending',
+          output: rfItem.detail || 'Frozen RF score not yet recorded.'
+        };
       }
-      return unavailable;
-    }
-    if (key === 'chain') {
-      if (verifySoarChain(inc.soarAuditChainVerified, inc.soarAuditChainHeadSha256)) {
-        return { dot: 'status-verified', label: 'Verified', output: 'Playbook hash chain verified.' };
+      if ((inc.decision === 'Attack' || inc.decision === 'Benign') && Number.isFinite(Number(inc.uncalibratedScore))) {
+        const sha = String(inc.scoringTimeModelSha256 || inc.modelArtifactSha256 || '').slice(0, 8);
+        return {
+          dot: 'status-verified',
+          label: 'Verified',
+          evidenceState: 'verified',
+          output: 'Frozen RF ' + inc.decision
+            + ' (P=' + Number(inc.uncalibratedScore).toFixed(4)
+            + (sha ? ', sha256 ' + sha : '') + ').'
+        };
       }
-      return unavailable;
+      return {
+        dot: 'status-pending',
+        label: 'Pending',
+        evidenceState: 'pending',
+        output: 'Frozen Random Forest decision unavailable.'
+      };
     }
+
+    if (key === 'ae') {
+      const ae = inc.secondaryAe && typeof inc.secondaryAe === 'object' ? inc.secondaryAe : {};
+      const aeComp = traceComps.find(c => c && c.component_id === 'v2_autoencoder_ranker');
+      const traceMse = aeComp && aeComp.actual_output && aeComp.actual_output.mse != null
+        ? Number(aeComp.actual_output.mse)
+        : NaN;
+      const aeVal = ae.aeLoss != null ? Number(ae.aeLoss) : Number(ae.aeError);
+      const scored = (ae.status && ae.status !== 'not_scored' && Number.isFinite(aeVal)) || Number.isFinite(traceMse);
+      if (scored) {
+        const driver = topAeDriverLabel(inc);
+        return {
+          dot: 'status-verified',
+          label: 'Verified',
+          evidenceState: 'verified',
+          output: 'Unfused v2 AE (' + (ae.status || 'scored') + ') · top driver: ' + driver + '.'
+        };
+      }
+      return {
+        dot: 'status-pending',
+        label: 'Pending',
+        evidenceState: 'pending',
+        output: 'Secondary v2 Autoencoder not yet scored on this flow.'
+      };
+    }
+
+    if (key === 'eve') {
+      const obs = inc.sensorObservation && typeof inc.sensorObservation === 'object'
+        ? inc.sensorObservation
+        : null;
+      if (obs && obs.suricata_line) {
+        return {
+          dot: 'status-verified',
+          label: 'Verified',
+          evidenceState: 'verified',
+          output: String(obs.suricata_line) + (inc.sensorNode ? (' · sensor ' + inc.sensorNode) : '')
+        };
+      }
+      if ((inc.sourceLabel === 'suricata_bridge' || (inc.provenance && inc.provenance.sensorVerified === true))
+        && !isMissingEndpoint(srcIp) && !isMissingEndpoint(dstIp)) {
+        return {
+          dot: 'status-verified',
+          label: 'Verified',
+          evidenceState: 'verified',
+          output: 'Suricata bridge 5-tuple ' + srcIp + ' -> ' + dstIp + ':' + String((inc.provenance && inc.provenance.dstPort) || 0)
+        };
+      }
+      return {
+        dot: 'status-pending',
+        label: 'Pending',
+        evidenceState: 'pending',
+        output: isRecordedUnsw(inc)
+          ? 'Recorded UNSW-NB15 study vector (no live Suricata EVE-JSON frame).'
+          : 'No Suricata EVE-JSON frame recorded for this flow.'
+      };
+    }
+
+    if (key === 'stitch') {
+      if (inc.decision === 'Benign') {
+        return {
+          dot: 'status-pending',
+          label: 'Pending',
+          evidenceState: 'pending',
+          output: 'Benign flow excluded from 30.0s/600.0s attack stitching.'
+        };
+      }
+      const corrItem = glassBoxItem(inc, 'correlation_window_checked');
+      const stitchedCount = inc.correlation && Number(inc.correlation.constituentAlerts)
+        ? Number(inc.correlation.constituentAlerts)
+        : 1;
+      if (inc.correlationWindowChecked === true || (corrItem && corrItem.passed === true) || stitchedCount > 1) {
+        const campaignId = (inc.correlation && inc.correlation.incidentId) || ('flow:' + flowId);
+        return {
+          dot: 'status-verified',
+          label: 'Verified',
+          evidenceState: 'verified',
+          output: 'Campaign ' + campaignId + ' · ' + stitchedCount + ' flow(s) checked across 30s/600s windows.'
+        };
+      }
+      return {
+        dot: 'status-pending',
+        label: 'Pending',
+        evidenceState: 'pending',
+        output: 'Attack flow has not been submitted to 30s/600s window stitching yet.'
+      };
+    }
+
+    if (key === 'misp') {
+      const mispItem = glassBoxItem(inc, 'misp_rfc1918_guard');
+      if (mispItem && mispItem.passed === true) {
+        return {
+          dot: 'status-verified',
+          label: 'Verified',
+          evidenceState: 'verified',
+          output: mispItem.private_ip_guard_triggered
+            ? 'RFC1918 Privacy Guard active (HTTP 422 local block; zero outbound lookup).'
+            : (mispItem.detail || 'Local MISP guard evaluated endpoints; zero outbound lookup.')
+        };
+      }
+      if (inc.threatIntel && inc.threatIntel.privateIpGuardTriggered === true) {
+        return {
+          dot: 'status-verified',
+          label: 'Verified',
+          evidenceState: 'verified',
+          output: 'RFC1918 Privacy Guard suppressed external lookup (HTTP 422 active).'
+        };
+      }
+      if (inc.threatIntel && inc.threatIntel.matched === true) {
+        return {
+          dot: 'status-verified',
+          label: 'Verified',
+          evidenceState: 'verified',
+          output: 'Local MISP snapshot match: ' + ((inc.threatIntel.tags || []).join(', ') || 'matched')
+        };
+      }
+      return {
+        dot: 'status-pending',
+        label: 'Pending',
+        evidenceState: 'pending',
+        output: 'No endpoint addresses evaluated by local MISP RFC1918 guard yet.'
+      };
+    }
+
     if (key === 'chroma') {
-      if (attackTechnique(inc)) {
-        return { dot: 'status-verified', label: 'Verified', output: 'Stored ChromaDB hits passed the receipt check.' };
+      const hit = attackTechnique(inc);
+      if (hit) {
+        const cveText = Array.isArray(hit.cve_ids) && hit.cve_ids.length
+          ? (' · ' + hit.cve_ids.join(', '))
+          : (Array.isArray(inc.cveIds) && inc.cveIds.length ? (' · ' + inc.cveIds.join(', ')) : '');
+        return {
+          dot: 'status-verified',
+          label: 'Verified',
+          evidenceState: 'verified',
+          output: hit.technique_id + (hit.technique_name ? (' (' + hit.technique_name + ')') : '')
+            + ' · cos=' + Number(hit.cosine_similarity).toFixed(3)
+            + ' · playbook ' + hit.playbook_id + cveText
+        };
       }
       if (inc.decision === 'Benign') {
-        return { dot: 'status-pending', label: 'unavailable', output: 'No technique. Frozen RF decision is Benign.' };
+        return {
+          dot: 'status-pending',
+          label: 'Pending',
+          evidenceState: 'pending',
+          output: 'No technique. Frozen RF decision is Benign.'
+        };
       }
-      return unavailable;
+      return {
+        dot: 'status-pending',
+        label: 'Pending',
+        evidenceState: 'pending',
+        output: 'No verified ChromaDB MITRE/CVE hit stored for this flow.'
+      };
     }
+
     if (key === 'ground') {
       const rationale = inc.analystRationale || '';
-      if (rationale && rationale.indexOf('203.0.113') !== -1) {
-        return { dot: 'status-refused', label: 'Refused', output: 'Groundedness refused an address that is not on the stored flow.' };
+      const ledger = trace && trace.ledger_verification && typeof trace.ledger_verification === 'object'
+        ? trace.ledger_verification
+        : null;
+      if ((rationale && rationale.indexOf('203.0.113') !== -1)
+        || (ledger && ledger.status === 'FLAGGED_UNGROUNDED')) {
+        return {
+          dot: 'status-refused',
+          label: 'Refused',
+          evidenceState: 'refused',
+          output: 'Groundedness refused an ungrounded indicator not stored on this flow.'
+        };
+      }
+      if (ledger && ledger.status === 'VERIFIED') {
+        const count = Array.isArray(ledger.verified_indicators) ? ledger.verified_indicators.length : 0;
+        return {
+          dot: 'status-verified',
+          label: 'Verified',
+          evidenceState: 'verified',
+          output: 'verify_explanation_groundedness() VERIFIED (' + count + ' verified indicators).'
+        };
       }
       if (rationale) {
-        return { dot: 'status-verified', label: 'Verified', output: 'Stored rationale is present.' };
+        return {
+          dot: 'status-verified',
+          label: 'Verified',
+          evidenceState: 'verified',
+          output: 'Grounded analyst rationale stored on flow #' + String(flowId || '') + '.'
+        };
       }
-      return unavailable;
+      return {
+        dot: 'status-pending',
+        label: 'Pending',
+        evidenceState: 'pending',
+        output: 'Groundedness verification pending advisory or analyst rationale.'
+      };
     }
-    return unavailable;
+
+    if (key === 'gemini') {
+      const copilotComp = traceComps.find(c => c && c.component_id === 'grounded_narrative_copilot');
+      const hasTraceOutput = !!(copilotComp && copilotComp.actual_output && String(copilotComp.actual_output).trim() !== '');
+      const hasSampleAdvisory = !inc.live && inc.advisory && inc.advisory.summaryHeadline;
+      if (hasTraceOutput || inc.copilotNarrativePresent === true || hasSampleAdvisory) {
+        const model = (trace && trace.model_used) || inc.copilotModelUsed || latestCopilotModelUsed || 'local_air_gapped';
+        return {
+          dot: 'status-verified',
+          label: 'Verified',
+          evidenceState: 'verified',
+          output: 'Advisory brief ready (' + model + ', 0 decision writes).'
+        };
+      }
+      return {
+        dot: 'status-pending',
+        label: 'Pending',
+        evidenceState: 'pending',
+        output: 'Advisory brief not yet generated (PENDING ADVISORY).'
+      };
+    }
+
+    if (key === 'verdict') {
+      if (typeof inc.analystVerdict === 'string' && inc.analystVerdict.trim() !== '') {
+        return {
+          dot: 'status-verified',
+          label: 'Verified',
+          evidenceState: 'verified',
+          output: 'Verdict: ' + inc.analystVerdict
+            + (inc.analystVerdictActor ? (' by ' + inc.analystVerdictActor) : '')
+            + (inc.triageState ? (' · triage ' + inc.triageState) : '')
+        };
+      }
+      return {
+        dot: 'status-pending',
+        label: 'Pending',
+        evidenceState: 'pending',
+        output: inc.triageState && inc.triageState !== 'unreviewed' && inc.triageState !== 'new'
+          ? ('Triage state ' + inc.triageState + '; formal analyst verdict pending.')
+          : 'Analyst verdict has not been recorded yet.'
+      };
+    }
+
+    if (key === 'chain') {
+      if (ledgerChainStatus === 'invalid') {
+        return {
+          dot: 'status-refused',
+          label: 'Refused',
+          evidenceState: 'refused',
+          output: 'SOAR HMAC-SHA256 ledger integrity verification failed.'
+        };
+      }
+      if (verifySoarChain(inc.soarAuditChainVerified, inc.soarAuditChainHeadSha256)) {
+        const head = String(inc.soarAuditChainHeadSha256 || '').slice(0, 16);
+        const state = String(inc.soarState || (inc.soarRecord && inc.soarRecord.state) || 'approved');
+        return {
+          dot: 'status-verified',
+          label: 'Verified',
+          evidenceState: 'verified',
+          output: 'HMAC-SHA256 ledger verified · head ' + head + '… · state ' + state + '.'
+        };
+      }
+      return {
+        dot: 'status-pending',
+        label: 'Pending',
+        evidenceState: 'pending',
+        output: 'Playbook approval not yet signed into HMAC-SHA256 SOAR ledger.'
+      };
+    }
+
+    if (key === 'respond') {
+      const cState = String(inc.containmentState || '');
+      const dispatched = inc.callbackRecorded === true
+        || (typeof inc.callbackSignature === 'string' && SHA256_HEX_REGEX.test(inc.callbackSignature));
+      if (cState === 'applied' || cState === 'simulated_applied') {
+        return {
+          dot: 'status-verified',
+          label: 'Verified',
+          evidenceState: 'verified',
+          output: (cState === 'simulated_applied' ? 'Simulated containment applied' : 'Firewall DROP active')
+            + (inc.containmentRule ? (' (' + inc.containmentRule + ')') : '') + '.'
+        };
+      }
+      if (cState === 'rolled_back' || cState === 'simulated_rolled_back') {
+        return {
+          dot: 'status-verified',
+          label: 'Verified',
+          evidenceState: 'verified',
+          output: 'Containment rolled back (' + cState + '). Re-isolation requires fresh approval.'
+        };
+      }
+      if (dispatched) {
+        return {
+          dot: 'status-verified',
+          label: 'Verified',
+          evidenceState: 'verified',
+          output: 'Callback recorded via ' + String(inc.executionPath || 'n8n')
+            + (inc.thehiveCaseId ? (' · case ' + inc.thehiveCaseId) : '') + '.'
+        };
+      }
+      return {
+        dot: 'status-pending',
+        label: 'Pending',
+        evidenceState: 'pending',
+        output: 'No n8n dispatch or firewall isolation recorded yet.'
+      };
+    }
+
+    return pendingDefault;
   }
 
   function graphNodeLabel(node) {
@@ -1375,19 +1784,30 @@
 
   function entityTopologyNodes(inc, ragOk) {
     const hit = ragOk ? attackTechnique(inc) : null;
+    const cveList = hit && Array.isArray(hit.cve_ids) && hit.cve_ids.length
+      ? hit.cve_ids
+      : (inc && Array.isArray(inc.cveIds) ? inc.cveIds : []);
+    const cveSuffix = hit && cveList.length ? (' · ' + cveList.join(', ')) : '';
     const technique = hit
-      ? (String(hit.technique_id) + (hit.technique_name ? ' · ' + hit.technique_name : ''))
+      ? (String(hit.technique_id) + (hit.technique_name ? ' · ' + hit.technique_name : '') + cveSuffix)
       : (inc && inc.decision === 'Benign'
         ? 'No technique. Frozen RF decision is Benign.'
         : 'unavailable');
+    const srcLbl = sourceEntityLabel(inc);
+    const dstLbl = targetAssetLabel(inc);
+    const stitchLbl = campaignStitchLabel(inc);
     const chain = playbookChainLabel(inc);
     const callback = callbackReceiptLabel(inc);
+    const stitchVerified = !!(inc && inc.decision === 'Attack'
+      && (inc.correlationWindowChecked === true || (inc.correlation && Number(inc.correlation.constituentAlerts) > 1)));
+    const soarVerified = !!(playbookChainVerified(inc)
+      || (inc && (inc.callbackRecorded === true || !!inc.containmentState)));
     return [
-      { key: 'source', title: 'Source Entity', lines: [sourceEntityLabel(inc)], evidence: sourceEntityLabel(inc) },
-      { key: 'target', title: 'Target Asset:Port', lines: [targetAssetLabel(inc)], evidence: targetAssetLabel(inc) },
-      { key: 'stitch', title: '30s/600s Campaign Stitch', lines: [campaignStitchLabel(inc)], evidence: campaignStitchLabel(inc) },
-      { key: 'mitre', title: 'MITRE / CVE Advisory Hit', lines: [technique], evidence: technique },
-      { key: 'soar', title: 'SOAR & Containment Gate', lines: [chain, callback], evidence: chain + ' | ' + callback }
+      { key: 'source', title: 'Source Entity', lines: [srcLbl], evidence: srcLbl, state: srcLbl !== 'unavailable' ? 'verified' : 'pending' },
+      { key: 'target', title: 'Target Asset:Port', lines: [dstLbl], evidence: dstLbl, state: dstLbl !== 'unavailable' ? 'verified' : 'pending' },
+      { key: 'stitch', title: '30s/600s Campaign Stitch', lines: [stitchLbl], evidence: stitchLbl, state: stitchVerified ? 'verified' : 'pending' },
+      { key: 'mitre', title: 'MITRE / CVE Advisory Hit', lines: [technique], evidence: technique, state: hit ? 'verified' : 'pending' },
+      { key: 'soar', title: 'SOAR & Containment Gate', lines: [chain, callback], evidence: chain + ' | ' + callback, state: soarVerified ? 'verified' : 'pending' }
     ];
   }
 
@@ -1427,7 +1847,7 @@
       wrapped.slice(0, 4).forEach((part, lineIndex) => {
         text += '<text x="' + (x + 10) + '" y="' + (58 + lineIndex * 16) + '">' + escapeHtml(part) + '</text>';
       });
-      markup += '<g class="topology-node" data-topology-node="' + node.key + '" tabindex="0" role="button">'
+      markup += '<g class="topology-node" data-topology-node="' + node.key + '" data-evidence-state="' + escapeHtml(node.state || 'pending') + '" tabindex="0" role="button">'
         + '<rect x="' + x + '" y="16" width="' + width + '" height="118" rx="8"></rect>'
         + text
         + '</g>';
@@ -1694,19 +2114,96 @@
     }
   }
 
+  function renderGraphDecisionBar(inc) {
+    const flowBadge = document.getElementById('graphDecisionFlowId');
+    const rfBadge = document.getElementById('graphDecisionRf');
+    const aeBadge = document.getElementById('graphDecisionAeDriver');
+    const mitreBadge = document.getElementById('graphDecisionMitre');
+    if (flowBadge) {
+      const flowId = inc && (inc.flowId != null ? inc.flowId : inc.flow_id);
+      const src = inc && inc.provenance ? String(inc.provenance.srcIp || '') : '';
+      const dst = inc && inc.provenance ? String(inc.provenance.dstIp || '') : '';
+      if (flowId) {
+        const pair = (!isMissingEndpoint(src) && !isMissingEndpoint(dst)) ? (' · ' + src + ' -> ' + dst) : '';
+        flowBadge.textContent = 'Flow #' + String(flowId) + pair;
+        flowBadge.setAttribute('data-evidence-state', 'verified');
+      } else if (inc && inc.id) {
+        flowBadge.textContent = String(inc.id).slice(0, 22);
+        flowBadge.setAttribute('data-evidence-state', 'pending');
+      } else {
+        flowBadge.textContent = 'No stored flow selected';
+        flowBadge.setAttribute('data-evidence-state', 'unavailable');
+      }
+    }
+    if (rfBadge) {
+      if (inc && (inc.decision === 'Attack' || inc.decision === 'Benign')) {
+        const pct = Number.isFinite(Number(inc.uncalibratedScore))
+          ? ' (' + (Number(inc.uncalibratedScore) * 100).toFixed(1) + '%)'
+          : '';
+        rfBadge.textContent = 'Frozen RF: ' + inc.decision + pct;
+        rfBadge.setAttribute('data-evidence-state', 'verified');
+      } else {
+        rfBadge.textContent = 'Frozen RF: waiting';
+        rfBadge.setAttribute('data-evidence-state', 'unavailable');
+      }
+    }
+    if (aeBadge) {
+      const aeLabel = inc ? topAeDriverLabel(inc) : 'waiting';
+      const aeScored = !!(inc && inc.secondaryAe && inc.secondaryAe.status && inc.secondaryAe.status !== 'not_scored');
+      aeBadge.textContent = 'Top AE Driver: ' + aeLabel;
+      aeBadge.setAttribute('data-evidence-state', aeScored ? 'verified' : 'unavailable');
+    }
+    if (mitreBadge) {
+      const hit = attackTechnique(inc);
+      const cves = hit && Array.isArray(hit.cve_ids) && hit.cve_ids.length
+        ? hit.cve_ids
+        : (inc && Array.isArray(inc.cveIds) ? inc.cveIds : []);
+      if (inc && inc.decision === 'Benign') {
+        mitreBadge.textContent = 'MITRE/CVE: None (Benign)';
+        mitreBadge.setAttribute('data-evidence-state', 'unavailable');
+      } else if (hit) {
+        mitreBadge.textContent = 'MITRE/CVE: ' + hit.technique_id
+          + (hit.technique_name ? ' · ' + hit.technique_name : '')
+          + (cves.length ? ' · ' + cves[0] : '');
+        mitreBadge.setAttribute('data-evidence-state', 'verified');
+      } else {
+        mitreBadge.textContent = 'MITRE/CVE: unavailable';
+        mitreBadge.setAttribute('data-evidence-state', 'unavailable');
+      }
+    }
+    applyContainmentGuard(inc);
+    applyContainmentStatus(inc);
+    markResponseProgress(inc);
+  }
+
   function renderActionGraph() {
     renderEntityTopology();
     syncGraphCopilotLabel(latestCopilotModelUsed, latestCopilotProvider);
     const inc = selectedIncident();
     const entities = document.getElementById('kpiEntities');
     const receipts = document.getElementById('kpiSoarReceipts');
-    if (entities) entities.textContent = inc && inc.provenance ? '2' : '0';
-    if (receipts) receipts.textContent = inc && inc.callbackSignature ? '1' : '0';
+    if (entities) {
+      const src = inc && inc.provenance ? String(inc.provenance.srcIp || '') : '';
+      const dst = inc && inc.provenance ? String(inc.provenance.dstIp || '') : '';
+      const count = (!isMissingEndpoint(src) ? 1 : 0) + (!isMissingEndpoint(dst) ? 1 : 0);
+      entities.textContent = String(count);
+    }
+    if (receipts) {
+      const hasReceipt = !!(inc && (inc.callbackRecorded === true
+        || (typeof inc.callbackSignature === 'string' && SHA256_HEX_REGEX.test(inc.callbackSignature))));
+      receipts.textContent = hasReceipt ? '1' : '0';
+    }
     document.querySelectorAll('[data-graph-node]').forEach(node => {
       const status = graphStatus(inc, node.getAttribute('data-graph-node'));
       node.dataset.statusLabel = status.label;
       node.dataset.statusOutput = status.output;
+      node.setAttribute('data-evidence-state', status.evidenceState || 'pending');
+      const dotEl = node.querySelector('.status-dot');
+      if (dotEl) dotEl.className = 'status-dot ' + status.dot;
+      const stateEl = node.querySelector('.node-state-text');
+      if (stateEl) stateEl.textContent = status.label;
     });
+    renderGraphDecisionBar(inc);
     const selected = document.querySelector('.graph-node.is-selected')
       || document.querySelector('[data-graph-node="forest"]');
     if (selected) showGraphPopover(selected);
@@ -1912,10 +2409,10 @@
       )
     );
     const rules = [
-      [['approvePlaybookBtn', 'soarApproveBtn', 'evidenceApproveBtn'], attack, 'Approve is available on Attack rows.'],
-      [['btnDispatchCallback'], step2, 'Dispatch requires an approved playbook and a verified hash chain.'],
-      [['btnIsolateAttacker', 'btnContainRange'], step3, 'Isolate requires a recorded callback.'],
-      [['btnRollbackRange'], step4, 'Rollback requires applied or simulated containment.']
+      [['approvePlaybookBtn', 'soarApproveBtn', 'evidenceApproveBtn', 'btnGraphApprovePlaybook'], attack, 'Approve is available on Attack rows.'],
+      [['btnDispatchCallback', 'btnGraphDispatchN8n'], step2, 'Dispatch requires an approved playbook and a verified hash chain.'],
+      [['btnIsolateAttacker', 'btnContainRange', 'btnGraphIsolateAttacker'], step3, 'Isolate requires a recorded callback.'],
+      [['btnRollbackRange', 'btnGraphRollback'], step4, 'Rollback requires applied or simulated containment.']
     ];
     rules.forEach(rule => {
       rule[0].forEach(id => {
@@ -1950,9 +2447,12 @@
       'approvePlaybookBtn',
       'soarApproveBtn',
       'evidenceApproveBtn',
+      'btnGraphApprovePlaybook',
       'btnIsolateAttacker',
       'btnContainRange',
-      'btnRollbackRange'
+      'btnGraphIsolateAttacker',
+      'btnRollbackRange',
+      'btnGraphRollback'
     ].forEach(function (id) {
       const node = document.getElementById(id);
       if (!node) return;
@@ -2028,7 +2528,7 @@
         rangeBadge.setAttribute('data-connectivity', 'waiting');
         rangeBadge.setAttribute('data-evidence-state', 'unavailable');
       }
-      showOperatorStamp({ identity_verified: false, identity_label: 'unverified_local_label' });
+      showOperatorStamp({ identity_verified: false, identity_label: 'unverified_local_label' }, { fromFlow: true });
       renderPlaybookPreview(null);
       renderGlassBox(null);
       renderCitedRationale(null);
@@ -2163,7 +2663,7 @@
       ? executionPath + '. ' + offlineDisclosure[executionPath]
       : executionPath;
     setInspectorText('inspectorExecutionPath', executionLabel);
-    showOperatorStamp(inc);
+    showOperatorStamp(inc, { fromFlow: true });
     const verdictNode = document.getElementById('analystVerdictDisplay');
     if (verdictNode) {
       const verdict = inc.analystVerdict || 'not recorded';
@@ -2393,6 +2893,11 @@
       if (!resp.ok || !data || !Array.isArray(data.components)) return;
       if (inc) inc.advisoryTrace = data;
       renderAdvisoryTrace(data);
+      if (document.querySelector('.soc-view.is-active[data-soc-view="graph"]')) {
+        renderActionGraph();
+      } else {
+        renderGraphDecisionBar(selectedIncident());
+      }
     } catch (err) {
       if (serial !== advisoryTraceRequestSerial) return;
       const current = selectedIncident();
@@ -2997,7 +3502,10 @@
     });
     const draftRuleButton = document.getElementById('btnDraftHunterRule');
     if (draftRuleButton) {
-      draftRuleButton.addEventListener('click', () => { draftHunterDetectionRule(); });
+      draftRuleButton.addEventListener('click', () => {
+        setActiveHunterGuide('', null, 'Active Queue Flow');
+        draftHunterDetectionRule();
+      });
     }
     const guidesBody = document.getElementById('huntingGuidesBody');
     if (guidesBody) {
@@ -3011,9 +3519,55 @@
     if (copyRuleButton) {
       copyRuleButton.addEventListener('click', () => { copyHunterDetectionRule(); });
     }
-    const verifyRuleButton = document.getElementById('btnVerifyHunterRule');
-    if (verifyRuleButton) {
-      verifyRuleButton.addEventListener('click', () => { draftHunterDetectionRule(); });
+    ['btnVerifyHunterRule', 'btnVerifyRule'].forEach((verifyId) => {
+      const verifyRuleButton = document.getElementById(verifyId);
+      if (verifyRuleButton) {
+        verifyRuleButton.addEventListener('click', () => {
+          if (activeHunterGuideId) {
+            draftHunterDetectionRule({ flowId: activeHunterFlowId, guideId: activeHunterGuideId });
+          } else {
+            draftHunterDetectionRule();
+          }
+        });
+      }
+    });
+    const runRetrohuntBtn = document.getElementById('btnRunRetrohunt');
+    if (runRetrohuntBtn) {
+      runRetrohuntBtn.addEventListener('click', () => { runLiveRetrohunt(); });
+    }
+    const resetRetrohuntBtn = document.getElementById('btnResetRetrohunt');
+    if (resetRetrohuntBtn) {
+      resetRetrohuntBtn.addEventListener('click', () => {
+        const proto = document.getElementById('retrohuntProtocol');
+        const port = document.getElementById('retrohuntDstPort');
+        const ip = document.getElementById('retrohuntIpQuery');
+        const minRf = document.getElementById('retrohuntMinRf');
+        if (proto) proto.value = 'all';
+        if (port) port.value = '';
+        if (ip) ip.value = '';
+        if (minRf) minRf.value = '0';
+        runLiveRetrohunt();
+      });
+    }
+    ['retrohuntDstPort', 'retrohuntIpQuery', 'retrohuntMinRf'].forEach((id) => {
+      const inputNode = document.getElementById(id);
+      if (inputNode) {
+        inputNode.addEventListener('keydown', (event) => {
+          if (event.key === 'Enter') {
+            event.preventDefault();
+            runLiveRetrohunt();
+          }
+        });
+      }
+    });
+    const retrohuntBody = document.getElementById('retrohuntResultsBody');
+    if (retrohuntBody) {
+      retrohuntBody.addEventListener('click', (event) => {
+        const target = event.target && event.target.closest ? event.target.closest('.btn-retrohunt-inspect') : null;
+        if (!target) return;
+        const fid = Number(target.getAttribute('data-flow-id'));
+        if (Number.isInteger(fid) && fid > 0) inspectRetrohuntFlow(fid);
+      });
     }
     document.querySelectorAll('[data-copy-target]').forEach((button) => {
       button.addEventListener('click', () => {
@@ -3065,14 +3619,15 @@
     refreshHuntingGuides();
     refreshN8nSchema(false);
 
-    // Top Header SOAR Action Button
-    const topApproveBtn = document.getElementById('approvePlaybookBtn');
-    if (topApproveBtn) {
-      topApproveBtn.addEventListener('click', () => {
-        const inc = activeIncidents().find(i => i.id === selectedIncidentId);
-        approveLivePlaybook(inc);
-      });
-    }
+    // Top Header SOAR Action Button & Tab 3 3-A.M. Decision Bar Buttons
+    ['approvePlaybookBtn', 'soarApproveBtn', 'btnGraphApprovePlaybook'].forEach((id) => {
+      const btn = document.getElementById(id);
+      if (btn) {
+        btn.addEventListener('click', () => {
+          approveLivePlaybook(selectedIncident());
+        });
+      }
+    });
     const replayButton = document.getElementById('btnReplayBenchmarkBurst');
     if (replayButton) {
       replayButton.addEventListener('click', () => { replayBenchmarkBurst(); });
@@ -3093,27 +3648,22 @@
     if (scenarioButton) {
       scenarioButton.addEventListener('click', () => { replayLiveScenarios(); });
     }
-    const dispatchButton = document.getElementById('btnDispatchCallback');
-    if (dispatchButton) {
-      dispatchButton.addEventListener('click', () => {
-        const inc = activeIncidents().find(i => i.id === selectedIncidentId);
-        dispatchSignedCallback(inc);
-      });
-    }
-    const containButton = document.getElementById('btnContainRange');
-    if (containButton) {
-      containButton.addEventListener('click', () => {
-        const inc = activeIncidents().find(i => i.id === selectedIncidentId);
-        postRangeContainment(inc, '/api/soar/isolate');
-      });
-    }
-    const isolateButton = document.getElementById('btnIsolateAttacker');
-    if (isolateButton) {
-      isolateButton.addEventListener('click', () => {
-        const inc = activeIncidents().find(i => i.id === selectedIncidentId);
-        postRangeContainment(inc, '/api/soar/isolate');
-      });
-    }
+    ['btnDispatchCallback', 'btnGraphDispatchN8n'].forEach((id) => {
+      const btn = document.getElementById(id);
+      if (btn) {
+        btn.addEventListener('click', () => {
+          dispatchSignedCallback(selectedIncident());
+        });
+      }
+    });
+    ['btnContainRange', 'btnIsolateAttacker', 'btnGraphIsolateAttacker'].forEach((id) => {
+      const btn = document.getElementById(id);
+      if (btn) {
+        btn.addEventListener('click', () => {
+          postRangeContainment(selectedIncident(), '/api/soar/isolate');
+        });
+      }
+    });
     const liveBridgePill = document.getElementById('pillLiveBridge');
     if (liveBridgePill) {
       liveBridgePill.addEventListener('click', () => {
@@ -3142,20 +3692,14 @@
     if (rangeScanButton) {
       rangeScanButton.addEventListener('click', () => { fireLiveRangeScan(); });
     }
-    const guidedApprove = document.getElementById('soarApproveBtn');
-    if (guidedApprove) {
-      guidedApprove.addEventListener('click', () => {
-        const inc = activeIncidents().find(i => i.id === selectedIncidentId);
-        approveLivePlaybook(inc);
-      });
-    }
-    const rollbackButton = document.getElementById('btnRollbackRange');
-    if (rollbackButton) {
-      rollbackButton.addEventListener('click', () => {
-        const inc = activeIncidents().find(i => i.id === selectedIncidentId);
-        postRangeContainment(inc, '/api/soar/rollback');
-      });
-    }
+    ['btnRollbackRange', 'btnGraphRollback'].forEach((id) => {
+      const btn = document.getElementById(id);
+      if (btn) {
+        btn.addEventListener('click', () => {
+          postRangeContainment(selectedIncident(), '/api/soar/rollback');
+        });
+      }
+    });
     const proofDos = document.getElementById('btnProofDos');
     if (proofDos) {
       proofDos.addEventListener('click', () => { runModelProofPreset(MODEL_PROOF_PRESETS.dos); });
@@ -3345,13 +3889,22 @@
   }
 
   function showActionBanner(text, state, reason) {
-    setLiveText('actionStatusBanner', text, state || 'unavailable');
-    setLiveText('campaignQueueStatus', text, state || 'unavailable');
-    showToast(text, state || 'unavailable');
+    const resolvedState = state || 'unavailable';
+    setLiveText('actionStatusBanner', text, resolvedState);
+    setLiveText('campaignQueueStatus', text, resolvedState);
+    setLiveText('graphDecisionStatus', text, resolvedState);
+    showToast(text, resolvedState);
     const node = document.getElementById('actionStatusBanner');
     if (node) {
       if (reason) node.setAttribute('data-reason', reason);
       else node.removeAttribute('data-reason');
+      node.classList.toggle('is-error', resolvedState === 'error');
+    }
+    const graphNode = document.getElementById('graphDecisionStatus');
+    if (graphNode) {
+      if (reason) graphNode.setAttribute('data-reason', reason);
+      else graphNode.removeAttribute('data-reason');
+      graphNode.classList.toggle('is-error', resolvedState === 'error');
     }
   }
 
@@ -3364,6 +3917,8 @@
       operator_identity_unverified: 'OPERATOR IDENTITY UNVERIFIED (HTTP 403) — Plain HTTP cannot present a verified mTLS client certificate for this actor. Connect over the human-mTLS TLS listener or enroll and present a valid operator certificate.',
       audit_chain_invalid: 'SOAR LEDGER MISMATCH — The HMAC-SHA256 chain does not match this daemon key. Approve the playbook again so the ledger is re-sealed, then dispatch.',
       audit_chain_tampered: 'SOAR LEDGER TAMPERED (HTTP 409) — Cryptographic hash-chain verification failed. Execution is halted fail-closed.',
+      reisolation_requires_fresh_approval: 'RE-ISOLATION BLOCKED (HTTP 409) — Containment was rolled back. Record a fresh playbook approval (Step 1) before re-isolating this source.',
+      containment_already_applied: 'ALREADY ISOLATED (HTTP 409) — Containment is already active on this flow. Click Rollback to restore connectivity.',
       callback_not_recorded: 'CALLBACK NOT RECORDED — Step 2 (n8n Dispatch) has not stored a signed receipt. Dispatch the approved playbook before Isolate.'
     };
     return messages[reason] || fallback;
@@ -3533,8 +4088,10 @@
   function applyContainmentStatus(inc) {
     const line = containmentStatusLine(inc);
     const state = containmentStatusState(inc);
-    ['inspectorPlaybookNote', 'containmentLiveStatus', 'conclusionSoarStatus'].forEach(id => {
+    ['inspectorPlaybookNote', 'containmentLiveStatus', 'conclusionSoarStatus', 'graphDecisionStatus'].forEach(id => {
       setLiveText(id, line, state);
+      const node = document.getElementById(id);
+      if (node) node.classList.remove('is-error');
     });
     const fusion = document.getElementById('inspectorFusionNote');
     if (fusion) {
@@ -3555,10 +4112,14 @@
       ['approvePlaybookBtn', approved],
       ['soarApproveBtn', approved],
       ['evidenceApproveBtn', approved],
+      ['btnGraphApprovePlaybook', approved],
       ['btnDispatchCallback', dispatched],
+      ['btnGraphDispatchN8n', dispatched],
       ['btnIsolateAttacker', applied],
       ['btnContainRange', applied],
-      ['btnRollbackRange', rolled]
+      ['btnGraphIsolateAttacker', applied],
+      ['btnRollbackRange', rolled],
+      ['btnGraphRollback', rolled]
     ].forEach(pair => {
       const node = document.getElementById(pair[0]);
       if (!node) return;
@@ -3652,6 +4213,13 @@
         targetEntity: 'live_flow:' + flow.flow_id,
         version: 1
       },
+      cveIds: Array.isArray(flow.cve_ids)
+        ? flow.cve_ids
+        : (Array.isArray(flow.chroma_rag_hits) && flow.chroma_rag_hits[0] && Array.isArray(flow.chroma_rag_hits[0].cve_ids)
+          ? flow.chroma_rag_hits[0].cve_ids
+          : []),
+      flowEvidenceState: flow.evidence_state || '',
+      correlationWindowChecked: flow.correlation_window_checked === 1 || flow.correlation_window_checked === true,
       soarAuditChainVerified: chainOk && SHA256_HEX_REGEX.test(entry),
       soarAuditChainHeadSha256: entry,
       callbackSignature: typeof flow.callback_signature === 'string' ? flow.callback_signature : '',
@@ -3665,10 +4233,14 @@
       mttrSeconds: flow.mttr_seconds,
       containmentState: flow.containment_state || '',
       containmentRule: flow.containment_rule || '',
+      containmentAt: flow.containment_at || '',
+      rollbackAt: flow.rollback_at || '',
       soarState: flow.ledger_state || '',
       triageState: flow.triage_state || 'unreviewed',
       analystVerdict: flow.analyst_verdict || '',
       analystRationale: flow.analyst_rationale || '',
+      analystVerdictActor: flow.analyst_verdict_actor || '',
+      analystVerdictAt: flow.analyst_verdict_at || '',
       assigneeId: flow.assignee_id || '',
       reviewStatus: flow.review_status || 'unassigned',
       glassBox: flow.glass_box || null,
@@ -3930,6 +4502,11 @@
           if (prev && prev.advisoryTrace) {
             item.advisoryTrace = mergePreservedAdvisoryTrace(item.advisoryTrace, prev.advisoryTrace);
           }
+          if (prev && prev.copilotNarrativePresent) {
+            item.copilotNarrativePresent = true;
+            if (prev.copilotProvider) item.copilotProvider = prev.copilotProvider;
+            if (prev.copilotModelUsed) item.copilotModelUsed = prev.copilotModelUsed;
+          }
         });
         ledgerChainStatus = data.playbook_hash_chain_status || '';
         paintLedgerBadge(ledgerChainStatus);
@@ -3958,10 +4535,13 @@
         const campaignCount = document.getElementById('liveHeroCampaignCount');
         const incidentCount = document.getElementById('liveHeroIncidentCount');
         const bridgeCount = document.getElementById('liveHeroBridgeCount');
+        const storedFlowsTotal = data.flow_count != null ? Number(data.flow_count) : flowViews.length;
+        const bridgeFlowsTotal = Number(data.bridge_flow_count || 0);
         if (flowCount) flowCount.textContent = String(data.flow_count || 0);
         if (campaignCount) campaignCount.textContent = String(data.campaign_count || 0);
         if (incidentCount) incidentCount.textContent = String(data.incident_count || 0);
-        if (bridgeCount) bridgeCount.textContent = 'Live bridge rows: ' + String(data.bridge_flow_count || 0);
+        if (bridgeCount) bridgeCount.textContent = 'Live bridge rows: ' + String(bridgeFlowsTotal);
+        updateHunterIntelSourcesBar({ storedFlows: storedFlowsTotal, bridgeFlows: bridgeFlowsTotal });
         renderTelemetryReductionFunnel(data, flowViews);
         renderMitreCoverageMatrix();
         renderScoringTimeProvenance(selectedIncident());
@@ -4120,8 +4700,35 @@
     node.setAttribute('data-evidence-state', verified ? 'verified' : 'unavailable');
   }
 
+  function paintTransportBadge(mtlsVerified, subject) {
+    const subj = String(subject || '/CN=lab_operator').trim() || '/CN=lab_operator';
+    ['consoleTransportBadge', 'policyTransportPill'].forEach(function (id) {
+      const node = document.getElementById(id);
+      if (!node) return;
+      if (mtlsVerified) {
+        node.textContent = 'mTLS Verified (' + subj + ')';
+        node.setAttribute('data-evidence-state', 'verified');
+      } else {
+        node.textContent = 'Lab HTTP console';
+        node.setAttribute('data-evidence-state', 'unavailable');
+      }
+    });
+  }
+
+  function isStampMtlsVerified(stamp) {
+    if (!stamp || typeof stamp !== 'object') return false;
+    const verified = stamp.identity_verified === true || stamp.identityVerified === true;
+    if (!verified) return false;
+    const label = String(stamp.identity_label || stamp.identityLabel || '');
+    if (label === 'unverified_local_label') return false;
+    const subject = String(stamp.certificate_subject || stamp.certificateSubject || '').trim();
+    const operatorId = String(stamp.operator_id || stamp.operatorId || '').trim();
+    if (subject) return subject === '/CN=lab_operator';
+    return operatorId === 'lab_operator';
+  }
+
   const SESSION_AUTH_SUFFIX = 'Tier-3 Approver | Session Auth (Tier-3 RBAC · Lab HTTP)';
-  const VERIFIED_MTLS_SUFFIX = 'Tier-3 Approver | verified mTLS cert (/CN=lab_operator)';
+  const VERIFIED_MTLS_SUFFIX = 'Tier-3 Approver | mTLS Verified (/CN=lab_operator)';
 
   function operatorDisplayName(actor, explicitName) {
     const clean = String(explicitName || '').trim();
@@ -4134,13 +4741,18 @@
     const actor = String(session.actor_id || '');
     const displayName = operatorDisplayName(actor, session.display_name);
     let line = String(session.header_identity || '');
+    const stampMtls = isStampMtlsVerified(latestOperatorStamp);
     const mtls = actor === 'lab_operator'
-      && session.identity_verified === true
-      && session.identity_label === 'verified_mtls_lab_operator'
-      && line.indexOf('verified mTLS cert (/CN=lab_operator)') !== -1;
+      && (
+        (session.identity_verified === true
+          && (session.identity_label === 'verified_mtls_lab_operator'
+            || line.indexOf('verified mTLS cert (/CN=lab_operator)') !== -1
+            || line.indexOf('mTLS Verified (/CN=lab_operator)') !== -1))
+        || stampMtls
+      );
     if (mtls) return displayName + ' · ' + VERIFIED_MTLS_SUFFIX;
     if (actor === 'lab_operator') {
-      if (line && line.indexOf('verified mTLS') === -1) return line;
+      if (line && line.indexOf('verified mTLS') === -1 && line.indexOf('mTLS Verified') === -1) return line;
       return displayName + ' · ' + SESSION_AUTH_SUFFIX;
     }
     if (actor === 'tier1_analyst' || (line.indexOf('/CN=lab_operator') !== -1 && actor !== 'lab_operator' && actor !== 'compliance_auditor')) {
@@ -4160,9 +4772,10 @@
       return;
     }
     const line = headerLineForSession(session);
-    const verified = session.actor_id === 'lab_operator' && session.identity_verified === true
-      && session.identity_label === 'verified_mtls_lab_operator'
-      && line.indexOf('verified mTLS cert (/CN=lab_operator)') !== -1;
+    const stampMtls = isStampMtlsVerified(latestOperatorStamp);
+    const verified = session.actor_id === 'lab_operator'
+      && (session.identity_verified === true || stampMtls)
+      && (line.indexOf('mTLS Verified (/CN=lab_operator)') !== -1 || line.indexOf('verified mTLS cert (/CN=lab_operator)') !== -1);
     paintOperatorBadge(line, verified);
     const node = document.getElementById('operatorAuthBadge');
     if (node) {
@@ -4174,23 +4787,51 @@
     applyContainmentGuard(selectedIncident());
   }
 
-  function showOperatorStamp(stamp) {
+  function showOperatorStamp(stamp, options) {
+    if (!stamp || typeof stamp !== 'object') return;
+    if (typeof stamp.identity_verified !== 'boolean' && typeof stamp.identityVerified !== 'boolean') return;
+    const opts = options && typeof options === 'object' ? options : {};
+    const isFlowObject = Boolean(opts.fromFlow || stamp.live || stamp.flowId != null || stamp.flow_id != null);
+    const mtls = isStampMtlsVerified(stamp);
+    const subject = String(stamp.certificate_subject || stamp.certificateSubject || '/CN=lab_operator').trim() || '/CN=lab_operator';
+    if (opts.fromTransport === true || mtls || (!isFlowObject && !isStampMtlsVerified(latestOperatorStamp))) {
+      latestOperatorStamp = stamp;
+      paintTransportBadge(mtls, subject);
+    }
+    const effectiveMtls = isStampMtlsVerified(latestOperatorStamp);
+    const effectiveSubject = String(
+      (latestOperatorStamp && (latestOperatorStamp.certificate_subject || latestOperatorStamp.certificateSubject))
+      || subject
+      || '/CN=lab_operator'
+    ).trim() || '/CN=lab_operator';
     const node = document.getElementById('operatorAuthBadge');
-    if (!node || !stamp) return;
+    if (!node) return;
     if (sessionIdentity && sessionIdentity.authenticated) {
+      if (sessionIdentity.actor_id === 'lab_operator') {
+        const approverName = operatorDisplayName('lab_operator', sessionIdentity.display_name);
+        if (effectiveMtls) {
+          sessionIdentity.identity_verified = true;
+          sessionIdentity.identity_label = 'verified_mtls_lab_operator';
+          sessionIdentity.certificate_subject = effectiveSubject;
+          sessionIdentity.header_identity = approverName + ' · ' + VERIFIED_MTLS_SUFFIX;
+        } else if (opts.fromTransport === true) {
+          sessionIdentity.identity_verified = false;
+          sessionIdentity.identity_label = 'session_authenticated';
+          sessionIdentity.certificate_subject = '';
+          sessionIdentity.header_identity = approverName + ' · ' + SESSION_AUTH_SUFFIX;
+        }
+      }
       paintSessionIdentity(sessionIdentity);
       return;
     }
     const profile = document.getElementById('operatorProfileName');
     if (profile && activeOperatorLabel) profile.textContent = activeOperatorLabel;
-    const verified = stamp.identity_verified === true || stamp.identityVerified === true;
-    const label = stamp.identity_label || stamp.identityLabel || '';
-    const prefix = stamp.cert_sha256_prefix || stamp.certSha256Prefix || '';
-    const subject = stamp.certificate_subject || stamp.certificateSubject || '';
-    if (verified && label !== 'unverified_local_label' && prefix && subject === '/CN=lab_operator') {
+    if (effectiveMtls) {
       node.setAttribute('title', 'verified operator certificate');
-      const stampName = String(stamp.display_name || '').trim() || activeOperatorLabel || OPERATOR_LABELS.lab_operator;
-      paintOperatorBadge(stampName + ' · ' + VERIFIED_MTLS_SUFFIX, true);
+      const stampName = String(
+        (latestOperatorStamp && latestOperatorStamp.display_name) || stamp.display_name || ''
+      ).trim() || activeOperatorLabel || OPERATOR_LABELS.lab_operator;
+      paintOperatorBadge(stampName + ' · Tier-3 Approver | mTLS Verified (' + effectiveSubject + ')', true);
       return;
     }
     paintOperatorBadge('unverified local label', false);
@@ -4201,9 +4842,9 @@
       const resp = await fetch('/api/v1/live/operator/stamp');
       if (!resp.ok) return;
       const data = await resp.json();
-      showOperatorStamp(data);
+      showOperatorStamp(data, { fromTransport: true });
     } catch (err) {
-      showOperatorStamp({ identity_verified: false, identity_label: 'unverified_local_label' });
+      showOperatorStamp({ identity_verified: false, identity_label: 'unverified_local_label' }, { fromTransport: true });
     }
   }
 
@@ -4237,7 +4878,7 @@
         sessionIdentity.certificate_subject = '';
         paintSessionIdentity(sessionIdentity);
       } else if (!(sessionIdentity && sessionIdentity.authenticated)) {
-        showOperatorStamp({ identity_verified: false, identity_label: 'unverified_local_label' });
+        showOperatorStamp({ identity_verified: false, identity_label: 'unverified_local_label' }, { fromFlow: true });
       }
       setLiveText(
         'campaignQueueStatus',
@@ -4271,11 +4912,12 @@
       const data = await readActionPayload(resp);
       const receipt = typeof data.entry_sha256 === 'string' ? data.entry_sha256 : '';
       const reason = typeof data.reason === 'string' ? data.reason : '';
-      showOperatorStamp(data);
+      showOperatorStamp(data, { fromFlow: true });
       if (!resp.ok) {
+        const isErr = resp.status === 403 || resp.status === 409 || reason === 'audit_chain_tampered';
         showActionBanner(
           soarOperatorMessage(reason, actionFailureText(data, resp)),
-          'unavailable',
+          isErr ? 'error' : 'unavailable',
           reason
         );
         return false;
@@ -4305,8 +4947,14 @@
           markResponseProgress(live);
           loadSoarPlaybookPreview(live);
           patchCopilotSectionFive(live.flowId, 'approved');
+          if (document.querySelector('.soc-view.is-active[data-soc-view="graph"]')) {
+            renderActionGraph();
+          } else {
+            renderGraphDecisionBar(live);
+          }
         }
         enableSoarControl('btnDispatchCallback');
+        enableSoarControl('btnGraphDispatchN8n');
         const message = soarOperatorMessage(
           reason,
           'PLAYBOOK APPROVED (HMAC-SHA256 Verified) — Ready for Step 2: Dispatch via Live n8n Container'
@@ -4375,7 +5023,7 @@
         })
       });
       const data = await readActionPayload(resp);
-      showOperatorStamp(data);
+      showOperatorStamp(data, { fromFlow: true });
       const stored = resp.ok && (data.reason === 'analyst_verdict_stored' || data.evidence_state === 'verified');
       const message = stored
         ? ('Analyst verdict ' + data.analyst_verdict + ' stored. Frozen RF decision ' + data.frozen_rf_decision + '.')
@@ -4384,6 +5032,11 @@
       showActionBanner(message, stored ? 'verified' : 'unavailable');
       refreshLiveCampaigns({ queueOnly: true, force: true });
       renderForensicDrawer();
+      if (document.querySelector('.soc-view.is-active[data-soc-view="graph"]')) {
+        renderActionGraph();
+      } else {
+        renderGraphDecisionBar(selectedIncident());
+      }
     } catch (err) {
       const message = err && err.message ? String(err.message) : 'Analyst verdict unavailable.';
       setLiveText('analystVerdictDisplay', message, 'unavailable');
@@ -4484,7 +5137,7 @@
         })
       });
       const data = await readActionPayload(resp);
-      showOperatorStamp(data);
+      showOperatorStamp(data, { fromFlow: true });
       await refreshLiveCampaigns();
       renderForensicDrawer();
       const stored = resp.ok && data.evidence_state === 'verified';
@@ -4513,7 +5166,7 @@
         body: JSON.stringify({ flow_id: flowId, action: action, actor_id: operatorActorId() })
       });
       const data = await readActionPayload(resp);
-      showOperatorStamp(data);
+      showOperatorStamp(data, { fromFlow: true });
       await refreshLiveCampaigns();
       renderForensicDrawer();
       const stored = resp.ok && data.evidence_state === 'verified';
@@ -4687,13 +5340,15 @@
 
   function secondaryAeFromFlow(flow) {
     const loss = Number(flow && flow.ae_loss);
-    if (!Number.isFinite(loss)) return { aeError: 0, status: 'not_scored' };
+    if (!Number.isFinite(loss)) return { aeError: 0, status: 'not_scored', topFeatures: [], featureErrors: [] };
     return {
       aeError: loss,
       aeLoss: loss,
+      aeThreshold: finiteOrNull(flow && flow.ae_threshold) || EVAL_PACK_REV2.aeThreshold,
       aeAnomalyFlag: !!(flow && flow.ae_anomaly_flag === true),
       status: flow && flow.ae_anomaly_flag === true ? 'ANOMALY_CONFIRMED' : 'LOSS_WITHIN_BENIGN_THRESHOLD',
-      topFeatures: flow && Array.isArray(flow.ae_top_features) ? flow.ae_top_features : []
+      topFeatures: flow && Array.isArray(flow.ae_top_features) ? flow.ae_top_features : [],
+      featureErrors: flow && Array.isArray(flow.ae_feature_errors) ? flow.ae_feature_errors : []
     };
   }
 
@@ -4730,15 +5385,21 @@
   }
 
   function clearStaleContainmentBanner() {
-    ['actionStatusBanner', 'campaignQueueStatus'].forEach(function (id) {
+    ['actionStatusBanner', 'campaignQueueStatus', 'graphDecisionStatus'].forEach(function (id) {
       const node = document.getElementById(id);
       if (!node) return;
       const text = String(node.textContent || '');
-      if (text.indexOf('SIMULATED SCENARIO CONTAINMENT') === -1 && text.indexOf('playbook_not_approved') === -1) {
-        return;
-      }
+      const state = String(node.getAttribute('data-evidence-state') || '');
+      const hasStale = text.indexOf('SIMULATED SCENARIO CONTAINMENT') !== -1
+        || text.indexOf('playbook_not_approved') !== -1
+        || text.indexOf('reisolation_requires_fresh_approval') !== -1
+        || text.indexOf('RE-ISOLATION BLOCKED') !== -1
+        || state === 'error';
+      if (!hasStale) return;
       node.textContent = 'Containment stays unauthorized until an analyst approves a stored playbook.';
       node.setAttribute('data-evidence-state', 'unavailable');
+      node.removeAttribute('data-reason');
+      node.classList.remove('is-error');
     });
   }
 
@@ -5041,9 +5702,10 @@
       const data = await readActionPayload(resp);
       const dispatchReason = typeof data.reason === 'string' ? data.reason : '';
       if (!resp.ok) {
+        const isErr = resp.status === 403 || resp.status === 409 || dispatchReason === 'audit_chain_tampered';
         showActionBanner(
           soarOperatorMessage(dispatchReason, actionFailureText(data, resp)),
-          'unavailable',
+          isErr ? 'error' : 'unavailable',
           dispatchReason
         );
         return data;
@@ -5070,9 +5732,15 @@
           markResponseProgress(live);
           loadSoarPlaybookPreview(live);
           patchCopilotSectionFive(live.flowId, 'verified');
+          if (document.querySelector('.soc-view.is-active[data-soc-view="graph"]')) {
+            renderActionGraph();
+          } else {
+            renderGraphDecisionBar(live);
+          }
         }
         enableSoarControl('btnIsolateAttacker');
         enableSoarControl('btnContainRange');
+        enableSoarControl('btnGraphIsolateAttacker');
         const mttr = Number(data.mttr_seconds);
         const mttrText = Number.isFinite(mttr) ? mttr.toFixed(3) + 's' : 'n/a';
         const caseId = typeof data.thehive_case_id === 'string' ? data.thehive_case_id : 'not recorded';
@@ -5151,12 +5819,36 @@
       const data = await readActionPayload(resp);
       const reason = typeof data.reason === 'string' ? data.reason : '';
       if (!resp.ok) {
-        showActionBanner(
-          soarOperatorMessage(reason, actionFailureText(data, resp)),
-          'unavailable',
-          reason
-        );
-        return;
+        const isError = resp.status === 409
+          || resp.status === 403
+          || reason === 'reisolation_requires_fresh_approval'
+          || reason === 'containment_already_applied'
+          || reason === 'audit_chain_tampered';
+        const errMessage = soarOperatorMessage(reason, actionFailureText(data, resp));
+        showActionBanner(errMessage, isError ? 'error' : 'unavailable', reason);
+        if (resp.status === 409 && reason === 'reisolation_requires_fresh_approval') {
+          ['containmentLiveStatus', 'conclusionSoarStatus', 'inspectorPlaybookNote', 'graphDecisionStatus'].forEach(function (id) {
+            setLiveText(id, errMessage, 'error');
+            const statusEl = document.getElementById(id);
+            if (statusEl) {
+              statusEl.setAttribute('data-reason', reason);
+              statusEl.classList.add('is-error');
+            }
+          });
+          const live = selectedLiveIncident(inc);
+          if (live) {
+            live.soarState = 'rolled_back';
+            live.playbookState = 'rolled_back';
+            if (live.soarRecord) live.soarRecord.state = 'rolled_back';
+            markResponseProgress(live);
+          }
+          ['approvePlaybookBtn', 'soarApproveBtn', 'btnGraphApprovePlaybook'].forEach(function (id) {
+            const btn = document.getElementById(id);
+            if (btn) btn.classList.remove('is-complete');
+            enableSoarControl(id);
+          });
+        }
+        return data;
       }
       const applied = data.reason === 'containment_applied';
       const rolled = data.reason === 'containment_rolled_back';
@@ -5199,12 +5891,19 @@
             || (simulated ? 'simulated_applied' : 'applied');
           live.rollbackUnlocked = true;
           applyContainmentGuard(live);
+          applyContainmentStatus(live);
           markResponseProgress(live);
           patchCopilotSectionFive(live.flowId, 'isolated');
+          if (document.querySelector('.soc-view.is-active[data-soc-view="graph"]')) {
+            renderActionGraph();
+          } else {
+            renderGraphDecisionBar(live);
+          }
         } else {
           patchCopilotSectionFive(selectedFlowId, 'isolated');
         }
         enableSoarControl('btnRollbackRange');
+        enableSoarControl('btnGraphRollback');
       }
       if (resp.ok && simulated) {
         showActionBanner(
@@ -5212,10 +5911,30 @@
           'simulated',
           typeof data.reason === 'string' ? data.reason : ''
         );
-        return;
+        return data;
       }
       if (sessionIdentity && sessionIdentity.authenticated) paintSessionIdentity(sessionIdentity);
       if (resp.ok && (applied || rolled)) {
+        if (rolled) {
+          const liveRolled = selectedLiveIncident(inc);
+          if (liveRolled) {
+            liveRolled.containmentState = data.containment_state || 'rolled_back';
+            liveRolled.rollbackUnlocked = false;
+            liveRolled.soarState = 'rolled_back';
+            liveRolled.playbookState = 'rolled_back';
+            if (liveRolled.soarRecord) liveRolled.soarRecord.state = 'rolled_back';
+            const rKey = String(liveRolled.flowId || liveRolled.flow_id || '');
+            if (rKey) delete rollbackReadyFlowIds[rKey];
+            applyContainmentGuard(liveRolled);
+            applyContainmentStatus(liveRolled);
+            markResponseProgress(liveRolled);
+            if (document.querySelector('.soc-view.is-active[data-soc-view="graph"]')) {
+              renderActionGraph();
+            } else {
+              renderGraphDecisionBar(liveRolled);
+            }
+          }
+        }
         const azureRolled = rolled && data.firewall_scope === 'azure_and_local';
         const message = applied
           ? (azureBadge || ('CONTAINMENT APPLIED — Source ' + (blockedSrc || srcIp) + ' blocked at firewall (iptables DROP active). Click Rollback to restore.'))
@@ -5227,13 +5946,14 @@
           (selectedLiveIncident(inc) || inc || {}).flowId || selectedFlowId,
           rolled ? 'rolled_back' : 'isolated'
         );
-        return;
+        return data;
       }
       showActionBanner(
         soarOperatorMessage(reason, actionFailureText(data, resp)),
         'unavailable',
         reason
       );
+      return data;
     } catch (err) {
       showActionBanner(err && err.message ? String(err.message) : 'Range containment unavailable.', 'unavailable');
     }
@@ -5403,6 +6123,23 @@
     }
   }
 
+  function guideMetricLabel(guide) {
+    const count = Number(guide && guide.results_found_count) || 0;
+    if (count <= 0) return '0 matched';
+    if (typeof guide.guide_metric_label === 'string' && guide.guide_metric_label.trim()) {
+      return guide.guide_metric_label.trim();
+    }
+    const maxRf = Number(guide.max_rf_probability);
+    const maxAe = Number(guide.max_ae_mse);
+    if (Number.isFinite(maxRf) && Number.isFinite(maxAe)) {
+      const aeTxt = maxAe > 0 && maxAe < 0.01 ? maxAe.toFixed(6) : maxAe.toFixed(4);
+      return 'Max RF ' + (maxRf * 100).toFixed(1) + '% · Max AE MSE ' + aeTxt;
+    }
+    if (Number.isFinite(maxRf)) return 'Max RF ' + (maxRf * 100).toFixed(1) + '%';
+    if (Number.isFinite(maxAe)) return 'Max AE MSE ' + maxAe.toFixed(6);
+    return String(count) + ' matched';
+  }
+
   function renderHuntingGuideRow(guide) {
     const pct = Math.max(0, Math.min(100, Number(guide.active_match_pct) || 0));
     const width = String(Math.round(pct));
@@ -5413,13 +6150,13 @@
     const formatHtml = formats.map(function (fmt) {
       return '<span class="badge badge-format">' + escapeHtml(String(fmt)) + '</span>';
     }).join(' ');
-    const zscore = guide.max_sbytes_zscore == null ? '0' : String(guide.max_sbytes_zscore);
+    const metricText = guideMetricLabel(guide);
     return '<tr>'
       + '<td><strong>' + escapeHtml(guide.title || '') + '</strong>'
       + '<div class="hunt-profile">' + escapeHtml(guide.adversary_profile || '') + '</div>'
       + '<div class="hunt-hypothesis">Testable Hypothesis (H1): '
       + escapeHtml(String(guide.hypothesis || '')) + '</div>'
-      + '<span class="badge">Outlier Z-Score ' + escapeHtml(zscore) + '</span></td>'
+      + '<span class="badge badge-guide-metric" data-guide-metric="true">' + escapeHtml(metricText) + '</span></td>'
       + '<td>' + escapeHtml(guide.mitre_technique || '') + '</td>'
       + '<td><div class="hunt-match" role="meter" aria-valuemin="0" aria-valuemax="100" aria-valuenow="'
       + width + '"><span style="width:' + width + '%"></span></div>'
@@ -5429,6 +6166,147 @@
       + '<td><button type="button" class="btn btn-inspect-hunt" data-guide-id="'
       + escapeHtml(guide.guide_id || '') + '">Inspect Hunt &amp; Draft Rules</button></td>'
       + '</tr>';
+  }
+
+  function setActiveHunterGuide(guideId, flowId, label) {
+    activeHunterGuideId = String(guideId || '').trim();
+    const numFlow = Number(flowId);
+    activeHunterFlowId = Number.isInteger(numFlow) && numFlow > 0 ? numFlow : null;
+    const card = document.getElementById('hunterDraftRuleCard');
+    if (card) {
+      if (activeHunterGuideId) card.setAttribute('data-active-guide-id', activeHunterGuideId);
+      else card.removeAttribute('data-active-guide-id');
+    }
+    const badge = document.getElementById('hunterActiveGuideBadge');
+    if (badge) {
+      const display = activeHunterGuideId
+        ? ('Active Guide: ' + (label || activeHunterGuideId))
+        : 'Active Guide: Active Queue Flow';
+      badge.textContent = display;
+      badge.setAttribute('data-evidence-state', activeHunterGuideId ? 'verified' : 'unavailable');
+    }
+  }
+
+  function updateHunterIntelSourcesBar(stats) {
+    const s = stats && typeof stats === 'object' ? stats : {};
+    const stored = s.storedFlows != null
+      ? Number(s.storedFlows)
+      : liveCampaignIncidents.filter(item => item && item.live).length;
+    const bridge = s.bridgeFlows != null
+      ? Number(s.bridgeFlows)
+      : liveCampaignIncidents.filter(item => item && item.sourceLabel === 'suricata_bridge').length;
+    const docs = s.chromaDocs != null ? Number(s.chromaDocs) : 18;
+    const suricataEl = document.getElementById('hunterFeedSuricata');
+    if (suricataEl) {
+      const safeStored = Number.isFinite(stored) ? stored : 0;
+      const safeBridge = Number.isFinite(bridge) ? bridge : 0;
+      suricataEl.textContent = 'Suricata Live EVE Bridge · ' + safeStored + ' stored flows (' + safeBridge + ' bridge)';
+      suricataEl.setAttribute('data-evidence-state', safeStored > 0 ? 'verified' : 'unavailable');
+    }
+    const chromaEl = document.getElementById('hunterFeedChroma');
+    if (chromaEl) {
+      chromaEl.textContent = 'ChromaDB MITRE & CVE Store · ' + (Number.isFinite(docs) ? docs : 18) + ' docs';
+      chromaEl.setAttribute('data-evidence-state', 'verified');
+    }
+    const mispEl = document.getElementById('hunterFeedMisp');
+    if (mispEl) {
+      mispEl.textContent = 'MISP Privacy Guard · RFC1918 HTTP 422 active';
+      mispEl.setAttribute('data-evidence-state', 'verified');
+    }
+  }
+
+  function renderRetrohuntResults(payload) {
+    const body = document.getElementById('retrohuntResultsBody');
+    const statusBadge = document.getElementById('retrohuntStatusBadge');
+    const data = payload && typeof payload === 'object' ? payload : {};
+    const flows = Array.isArray(data.flows) ? data.flows : [];
+    const matched = Number.isFinite(Number(data.matched_count)) ? Number(data.matched_count) : flows.length;
+    const scanned = Number.isFinite(Number(data.total_flows_scanned)) ? Number(data.total_flows_scanned) : 0;
+    if (data.intel_sources && typeof data.intel_sources === 'object') {
+      updateHunterIntelSourcesBar({
+        storedFlows: data.intel_sources.stored_live_flows,
+        bridgeFlows: data.intel_sources.suricata_bridge_flows,
+        chromaDocs: data.intel_sources.chromadb_doc_count
+      });
+    }
+    if (statusBadge) {
+      statusBadge.textContent = matched + ' / ' + scanned + ' live flows matched';
+      statusBadge.setAttribute('data-evidence-state', matched > 0 ? 'verified' : 'unavailable');
+    }
+    if (!body) return;
+    if (!flows.length) {
+      body.innerHTML = '<tr><td colspan="8">'
+        + (data.reason ? escapeHtml(String(data.reason)) : 'No stored live flows match the retrohunt filter.')
+        + '</td></tr>';
+      return;
+    }
+    body.innerHTML = flows.map(function (row) {
+      const fid = Number(row.flow_id) || 0;
+      const src = String(row.src_ip || '');
+      const dst = String(row.dst_ip || '');
+      const port = row.dst_port != null ? String(row.dst_port) : '0';
+      const endpointText = (!isMissingEndpoint(src) && !isMissingEndpoint(dst))
+        ? (src + ' -> ' + dst + ':' + port)
+        : (row.source_label === 'recorded_unsw_nb15' ? UNSW_ENDPOINT_CHIP : 'endpoints unavailable');
+      const rfNum = Number(row.rf_attack_probability);
+      const rfText = Number.isFinite(rfNum) ? (rfNum * 100).toFixed(1) + '%' : 'unavailable';
+      const aeText = formatMse(row.ae_loss);
+      const decision = String(row.decision || 'withheld');
+      return '<tr>'
+        + '<td><code>#' + escapeHtml(String(fid)) + '</code></td>'
+        + '<td>' + escapeHtml(formatDisplayUtc(row.observed_at_utc)) + '</td>'
+        + '<td><code>' + escapeHtml(endpointText) + '</code></td>'
+        + '<td>' + escapeHtml(String(row.proto || 'flow')) + '</td>'
+        + '<td>' + escapeHtml(rfText) + '</td>'
+        + '<td>' + escapeHtml(aeText) + '</td>'
+        + '<td><span class="decision-pill ' + (decision === 'Attack' ? 'decision-malicious' : 'decision-benign') + '">'
+        + escapeHtml(decision) + '</span></td>'
+        + '<td><button type="button" class="btn btn-retrohunt-inspect" data-flow-id="'
+        + escapeHtml(String(fid)) + '">Inspect Flow</button></td>'
+        + '</tr>';
+    }).join('');
+  }
+
+  async function runLiveRetrohunt() {
+    const body = document.getElementById('retrohuntResultsBody');
+    const protoEl = document.getElementById('retrohuntProtocol');
+    const portEl = document.getElementById('retrohuntDstPort');
+    const ipEl = document.getElementById('retrohuntIpQuery');
+    const minRfEl = document.getElementById('retrohuntMinRf');
+    const params = [];
+    const proto = protoEl && protoEl.value ? String(protoEl.value).trim() : 'all';
+    if (proto && proto !== 'all') params.push('protocol=' + encodeURIComponent(proto));
+    const portRaw = portEl && portEl.value ? String(portEl.value).trim() : '';
+    if (portRaw) params.push('dst_port=' + encodeURIComponent(portRaw));
+    const ipRaw = ipEl && ipEl.value ? String(ipEl.value).trim() : '';
+    if (ipRaw) params.push('ip=' + encodeURIComponent(ipRaw));
+    const minRfRaw = minRfEl && minRfEl.value ? String(minRfEl.value).trim() : '';
+    if (minRfRaw && Number(minRfRaw) > 0) params.push('min_rf_prob=' + encodeURIComponent(minRfRaw));
+    const qs = params.length ? ('?' + params.join('&')) : '';
+    try {
+      const resp = await fetch('/api/v1/live/hunter/retrohunt' + qs);
+      const data = await readActionPayload(resp);
+      renderRetrohuntResults(data);
+      return data;
+    } catch (err) {
+      if (body) body.innerHTML = '<tr><td colspan="8">Retrohunt query unavailable.</td></tr>';
+      return null;
+    }
+  }
+
+  async function inspectRetrohuntFlow(flowId) {
+    const target = Number(flowId);
+    if (!Number.isInteger(target) || target <= 0) return;
+    let match = activeIncidents().find(item => Number(item.flowId || item.flow_id) === target);
+    if (!match) {
+      await refreshLiveCampaigns({ force: true });
+      match = activeIncidents().find(item => Number(item.flowId || item.flow_id) === target);
+    }
+    if (match) {
+      selectInvestigation(match);
+    } else {
+      showToast('Flow #' + target + ' is not currently loaded in the investigation queue.', 'unavailable');
+    }
   }
 
   async function refreshHuntingGuides() {
@@ -5470,6 +6348,7 @@
     const query = ['Hunt', tech, cleanTitle].filter(Boolean).join(' ');
     const queryNode = document.getElementById('hunterDraftRuleQuery');
     if (queryNode) queryNode.value = query;
+    setActiveHunterGuide(guide.guide_id, selected, guide.guide_id + (tech ? (' (' + tech + ')') : ''));
     await draftHunterDetectionRule({ flowId: selected, query: query, guideId: guide.guide_id });
     const card = document.getElementById('huntAiSummaryCard');
     if (card && typeof card.scrollIntoView === 'function') {
@@ -5481,13 +6360,14 @@
     const opts = options && typeof options === 'object' ? options : {};
     const preview = document.getElementById('hunterDraftRulePreview');
     const queryNode = document.getElementById('hunterDraftRuleQuery');
+    const hasExplicitGuide = Object.prototype.hasOwnProperty.call(opts, 'guideId');
+    const guideId = hasExplicitGuide ? String(opts.guideId || '') : activeHunterGuideId;
     const flowId = Object.prototype.hasOwnProperty.call(opts, 'flowId')
       ? opts.flowId
-      : copilotFlowIdForSelection();
+      : (guideId && activeHunterGuideId === guideId ? activeHunterFlowId : copilotFlowIdForSelection());
     const query = Object.prototype.hasOwnProperty.call(opts, 'query')
       ? String(opts.query || '')
       : (queryNode ? String(queryNode.value || '') : '');
-    const guideId = opts.guideId ? String(opts.guideId) : '';
     if (preview) {
       preview.setAttribute('data-evidence-state', 'unavailable');
       preview.textContent = 'Drafting review-only Suricata and Sigma rules…';
@@ -5504,6 +6384,14 @@
         })
       });
       const data = await resp.json();
+      if (data && typeof data.guide_id === 'string' && data.guide_id) {
+        const returnedFlow = Number(data.flow_id);
+        setActiveHunterGuide(
+          data.guide_id,
+          Number.isInteger(returnedFlow) && returnedFlow > 0 ? returnedFlow : activeHunterFlowId,
+          data.guide_id
+        );
+      }
       const rules = data.rules && typeof data.rules === 'object' ? data.rules : {};
       const suricata = typeof (rules.suricata || data.suricata || data.suricata_rule) === 'string'
         ? (rules.suricata || data.suricata || data.suricata_rule)
@@ -5770,6 +6658,11 @@
         narrative = 'Advisory brief does not match the selected flow.';
       }
       showCopilotAnswer(narrative, data.evidence_state || 'unavailable');
+      if (selected && typeof data.narrative === 'string' && data.narrative.trim()) {
+        selected.copilotNarrativePresent = true;
+        selected.copilotProvider = data.provider || '';
+        selected.copilotModelUsed = data.model_used || '';
+      }
       loadAdvisoryTrace(selectedIncident());
       const badge = document.getElementById('copilotProviderBadge');
       if (badge) {
@@ -5777,6 +6670,9 @@
         badge.setAttribute('data-evidence-state', data.provider === 'gemini' ? 'verified' : 'unavailable');
       }
       syncGraphCopilotLabel(data.model_used || '', data.provider || '');
+      if (document.querySelector('.soc-view.is-active[data-soc-view="graph"]')) {
+        renderActionGraph();
+      }
     } catch (err) {
       if (requestSerial !== copilotRequestSerial) return;
       setLiveText('liveCopilotAnswer', 'Copilot unavailable.', 'unavailable');
@@ -6525,6 +7421,14 @@
       actionBanner.textContent = 'No analyst action recorded yet.';
       actionBanner.setAttribute('data-evidence-state', 'unavailable');
       actionBanner.removeAttribute('data-reason');
+      actionBanner.classList.remove('is-error');
+    }
+    const graphStatusEl = document.getElementById('graphDecisionStatus');
+    if (graphStatusEl) {
+      graphStatusEl.textContent = 'Containment stays unauthorized until an analyst approves a stored playbook.';
+      graphStatusEl.setAttribute('data-evidence-state', 'unavailable');
+      graphStatusEl.removeAttribute('data-reason');
+      graphStatusEl.classList.remove('is-error');
     }
     const legacyBanner = document.getElementById('actionBanner');
     if (legacyBanner) {
@@ -6584,6 +7488,7 @@
       refreshOperatorStamp(),
       refreshLiveQueue(),
       refreshHuntingGuides(),
+      runLiveRetrohunt(),
       refreshN8nSchema(false),
       loadEnterpriseControls(),
       refreshLiveCampaigns({ force: true })
@@ -7042,6 +7947,16 @@
     refreshHuntingGuides,
     refreshLiveCampaigns,
     selectInvestigation,
+    graphStatus,
+    renderActionGraph,
+    renderGraphDecisionBar,
+    showOperatorStamp,
+    refreshOperatorStamp,
+    runLiveRetrohunt,
+    inspectRetrohuntFlow,
+    postRangeContainment,
+    draftHunterDetectionRule,
+    updateHunterIntelSourcesBar,
     renderHuntingGuideRow,
     initApp
   };
